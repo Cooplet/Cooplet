@@ -380,6 +380,20 @@ async fn problem_details_are_structured_and_their_display_is_safe() -> TestResul
              br#"{"type":"https://cooplet.dev/problems/resync-required","title":"Resync required","status":410,"detail":"expired","code":"resync_required","retryable":false,"extensions":{"floor_seq":42}}"#),
             ("502 Bad Gateway", &[], b"test-secret from proxy"),
             ("502 Bad Gateway", &[("Content-Type", "application/problem+json")], b"not JSON"),
+            ("503 Service Unavailable", &[("Content-Type", "application/problem+json")],
+             br#"{"type":"about:blank","title":"Gateway unavailable","status":503}"#),
+            ("429 Too Many Requests", &[("Content-Type", "application/problem+json")],
+             br#"{"title":"Gateway rate limit"}"#),
+            ("503 Service Unavailable", &[("Content-Type", "application/problem+json")],
+             br#"{"type":"https://gateway.example/problems/draining","status":503,"code":"UPSTREAM_DRAINING"}"#),
+            ("429 Too Many Requests", &[("Content-Type", "application/problem+json")],
+             br#"{"status":429,"code":1001}"#),
+            ("503 Service Unavailable", &[("Content-Type", "application/problem+json")],
+             br#"{"status":503,"code":"overloaded"}"#),
+            ("503 Service Unavailable", &[("Content-Type", "application/problem+json")],
+             br#"{"type":"https://cooplet.dev/problems/overloaded","title":"Overloaded","status":503}"#),
+            ("503 Service Unavailable", &[("Content-Type", "application/problem+json")],
+             br#"{"type":"about:blank","title":"Gateway unavailable","status":502}"#),
         ];
         for (status, headers, body) in fixtures {
             let (_, peer) = server.accept().await?;
@@ -408,6 +422,18 @@ async fn problem_details_are_structured_and_their_display_is_safe() -> TestResul
             client.get_json::<Value>("/v1/health", &[]).await,
             Err(ClientError::Protocol(_))
         ));
+        for status in [503, 429, 503, 429, 503] {
+            assert!(matches!(
+                client.get_json::<Value>("/v1/health", &[]).await,
+                Err(ClientError::UnexpectedStatus { status: observed }) if observed == status
+            ));
+        }
+        for _ in 0..2 {
+            assert!(matches!(
+                client.get_json::<Value>("/v1/health", &[]).await,
+                Err(ClientError::Protocol(_))
+            ));
+        }
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     let (a, b) = tokio::join!(call, serve);
