@@ -81,6 +81,16 @@ impl Runner {
         Ok((daemon, client))
     }
 
+    pub(super) fn hold_writer(&self) -> TestResult<Connection> {
+        let db = Connection::open_with_flags(
+            self.state.join("node.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(db)
+    }
+
     fn worker_group(&self, run: &RunId) -> TestResult<i32> {
         let connection = Connection::open_with_flags(
             self.state.join("node.sqlite3"),
@@ -93,6 +103,13 @@ impl Runner {
         )?;
         Ok(pgid)
     }
+}
+
+pub(super) async fn release_after_busy_timeout(writer: Connection) -> TestResult {
+    // Force at least one failed transaction at the normal five-second busy timeout.
+    sleep(Duration::from_secs(6)).await;
+    writer.execute_batch("ROLLBACK")?;
+    Ok(())
 }
 
 async fn hub_start(
@@ -328,6 +345,7 @@ async fn workflow_ask_resolves_live_and_offline_hub_answers_without_redelivery()
         ErrorCode::NotFound,
         404,
     )?;
+    let writer = runner.hold_writer()?;
     hub_answer(
         &hub.admin,
         &enrollment.node_id,
@@ -336,6 +354,7 @@ async fn workflow_ask_resolves_live_and_offline_hub_answers_without_redelivery()
         "Approved live",
     )
     .await?;
+    release_after_busy_timeout(writer).await?;
     let completed = run_state(&node, &live, "completed").await?;
     assert_eq!(completed["result"]["text"], "Approved live");
     assert_eq!(online_epoch(&hub.admin, &enrollment.node_id).await?, epoch);

@@ -3,7 +3,7 @@ use std::env;
 use cooplet_protocol::{RunId, ServicePrincipalId, ThreadReadResponse};
 use tokio::io::AsyncReadExt;
 
-use super::workflow_ask::{Runner, run_state, stop_node};
+use super::workflow_ask::{Runner, release_after_busy_timeout, run_state, stop_node};
 use super::*;
 
 const WORKFLOW: &str = "thread-attachments";
@@ -228,7 +228,9 @@ async fn workflow_thread_revoked_hub_origin_settles_the_pending_relay() -> TestR
             Some("revoke-relay-authority"),
         )
         .await?;
+    let writer = runner.hold_writer()?;
     pause.release()?;
+    release_after_busy_timeout(writer).await?;
     let completed = run_state(&node, &run_id, "completed").await?;
     assert_eq!(completed["result"]["rejection"], "forbidden");
     assert_eq!(completed["result"]["local_size_bytes"], 3);

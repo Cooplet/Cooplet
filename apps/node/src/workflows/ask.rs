@@ -359,7 +359,7 @@ async fn finish(
     let write_operation = operation.clone();
     let committed = state
         .operations
-        .finalize(move |tx| {
+        .record_proof(move |tx| {
             let now = now_ms().map_err(NodeError::from)?;
             write_access.require_active(tx, now)?;
             if !matches!(

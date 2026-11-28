@@ -126,6 +126,24 @@ impl OperationGuard {
     }
 }
 
+fn retryable_journal_error(error: &StorageError) -> bool {
+    match error {
+        StorageError::CommitFailed(_)
+        | StorageError::WriteOutcomeUnknown
+        | StorageError::StorageFull => true,
+        StorageError::Sqlite(error) => matches!(
+            error.sqlite_error_code(),
+            Some(
+                rusqlite::ErrorCode::DatabaseBusy
+                    | rusqlite::ErrorCode::DatabaseLocked
+                    | rusqlite::ErrorCode::SystemIoFailure
+                    | rusqlite::ErrorCode::OperationInterrupted
+            )
+        ),
+        _ => false,
+    }
+}
+
 impl OperationBook {
     pub fn new(db: DbActor, reads: ReadPool) -> Self {
         Self::with_shutdown(db, reads, watch::channel(false).1)
@@ -336,8 +354,8 @@ impl OperationBook {
             .await?
     }
 
-    /// Record evidence already obtained from a managed process. Queue behind older writes
-    /// and repeat the caller's idempotent transaction if its commit was ambiguous.
+    /// Retain an observed outcome while waiting for the local journal.
+    /// The transaction must be idempotent across an ambiguous commit.
     pub(crate) async fn record_proof<T, F>(&self, write: F) -> Result<T>
     where
         T: Send + 'static,
@@ -351,11 +369,9 @@ impl OperationBook {
         loop {
             let attempt = write.clone();
             match self.db.write_wait(move |tx| attempt(tx)).await {
-                Err(WriteFailure::Storage(
-                    StorageError::CommitFailed(_)
-                    | StorageError::WriteOutcomeUnknown
-                    | StorageError::StorageFull,
-                )) if !*self.shutdown.borrow() => {
+                Err(WriteFailure::Storage(error))
+                    if !*self.shutdown.borrow() && retryable_journal_error(&error) =>
+                {
                     if delay == Duration::from_millis(20) {
                         tracing::warn!("Retrying the workflow journal after a storage error");
                     }

@@ -53,11 +53,10 @@ pub(super) async fn run(
                 }
             };
             match result {
+                // The only observer of an admitted question stays attached until
+                // it can read and settle the receipt, or its attempt is closed.
                 Err(error)
-                    if matches!(
-                        error.code(),
-                        ErrorCode::Overloaded | ErrorCode::DeliveryUnknown
-                    ) =>
+                    if retryable_read(error.code()) || error.code() == ErrorCode::StorageFull =>
                 {
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_TRANSPORT_RETRY);

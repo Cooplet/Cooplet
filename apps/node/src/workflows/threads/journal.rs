@@ -354,9 +354,25 @@ pub(super) async fn complete(
     } else {
         None
     };
-    state
+    let settled = state
         .operations
-        .finalize(move |tx| {
+        .record_proof(move |tx| {
+            // An earlier unacknowledged commit can already own the terminal
+            // receipt and its event. Return its outcome without publishing twice.
+            let prior = match operation.lookup_state(tx)? {
+                ReceiptLookup::Pending { .. } => None,
+                ReceiptLookup::Succeeded(value) => Some(Ok(value)),
+                ReceiptLookup::Failed(error) => Some(Err(error)),
+                ReceiptLookup::Unknown { problem, .. } => {
+                    Some(Err(problem.unwrap_or_else(|| unknown(&operation.id))))
+                }
+                ReceiptLookup::Missing => {
+                    return Err(NodeError::internal("Missing workflow bridge receipt").into());
+                }
+            };
+            if prior.is_some() {
+                return Ok(WriteOutcome::new(prior));
+            }
             let now = now_ms().map_err(NodeError::from)?;
             match &saved {
                 Ok(value) => operation.succeed(tx, now, value)?,
@@ -369,10 +385,10 @@ pub(super) async fn complete(
             if stop_attempt {
                 interrupt_if_active(tx, &caller, now, fence.as_ref())?;
             }
-            Ok(WriteOutcome::with_events((), vec![event]))
+            Ok(WriteOutcome::with_events(None, vec![event]))
         })
         .await?;
-    result
+    settled.unwrap_or(result)
 }
 
 async fn interrupt(state: &NodeState, access: &WorkflowAccess) -> Result<()> {
@@ -380,7 +396,7 @@ async fn interrupt(state: &NodeState, access: &WorkflowAccess) -> Result<()> {
     let fence = state.workflows.attempt_fence(access).await;
     state
         .operations
-        .finalize(move |tx| {
+        .record_proof(move |tx| {
             let now = now_ms().map_err(NodeError::from)?;
             interrupt_if_active(tx, &caller, now, fence.as_ref())?;
             Ok(WriteOutcome::new(()))
