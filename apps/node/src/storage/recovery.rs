@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::Path,
     time::{Duration, Instant},
 };
@@ -92,16 +93,16 @@ async fn recover_inner(
         .db()
         .write_sqlite(move |tx| recover_transactions(tx, now_ms, recovery_boot_id.as_deref()))
         .await?;
-    let token_cleanup_confirmed = if let Some(state_dir) = state_dir.map(Path::to_path_buf) {
+    let unverified_tokens = if let Some(state_dir) = state_dir.map(Path::to_path_buf) {
         match tokio::task::spawn_blocking(move || sweep_tokens(&state_dir)).await? {
-            Ok(()) => true,
+            Ok(unverified) => Some(unverified),
             Err(error) => {
-                tracing::warn!(%error, "Could not verify workflow credential cleanup on startup");
-                false
+                tracing::warn!(%error, "Could not verify workflow credential root cleanup on startup");
+                None
             }
         }
     } else {
-        true
+        Some(HashSet::new())
     };
 
     let candidates = engine
@@ -116,7 +117,7 @@ async fn recover_inner(
             .await?;
     engine
         .db()
-        .write_sqlite(move |tx| finalize_cleanup(tx, now_ms, proofs, token_cleanup_confirmed))
+        .write_sqlite(move |tx| finalize_cleanup(tx, now_ms, proofs, unverified_tokens.as_ref()))
         .await
 }
 
@@ -524,7 +525,7 @@ fn finalize_cleanup(
     tx: &Transaction<'_>,
     now: i64,
     proofs: Vec<CleanupProof>,
-    token_cleanup_confirmed: bool,
+    unverified_tokens: Option<&HashSet<RunId>>,
 ) -> rusqlite::Result<WriteOutcome<()>> {
     let mut events = Vec::new();
     for proof in proofs {
@@ -561,7 +562,7 @@ fn finalize_cleanup(
                 interrupted_error(proof.run.error.as_deref()),
             )
         };
-        if token_cleanup_confirmed
+        if unverified_tokens.is_some_and(|unverified| !unverified.contains(&run_id))
             && proof.runner_gone
             && finish_run_cleanup(tx, now, &proof.run, state, error.as_deref())?
         {

@@ -443,12 +443,13 @@ fn send(
             schema,
             ..
         } => {
+            let workflow = crate::clients::is_workflow_turn(&operation_key);
             let input = if named_output {
                 SubmittedInput::NamedOutput
             } else {
                 SubmittedInput::UserMessage(operation_key)
             };
-            observed.begin_submit(input, schema.is_some());
+            observed.begin_submit(input, schema.is_some(), workflow);
         }
         Operation::Approval { .. } => {
             observed.approvals.consume_current();

@@ -4,6 +4,7 @@ use tokio::sync::oneshot;
 
 use crate::clients::{
     AdapterEventKind, BoundedTurnText, ParticipantRuntimeState, SubmitOutcome, TurnFinishStatus,
+    is_workflow_turn,
 };
 
 use super::rpc::{Reply, State};
@@ -177,7 +178,10 @@ impl Turn {
                 if self.run == NativeRun::Managed && frame["message"]["role"] == "assistant" =>
             {
                 self.verify_continuation_input = false;
-                self.assistant = Some(final_assistant(&frame["message"]));
+                self.assistant = Some(final_assistant(
+                    &frame["message"],
+                    is_workflow_turn(&self.operation_key),
+                ));
             }
             "compaction_end" if frame["reason"] == "manual" => {
                 self.saw_manual_compaction_end = true;
@@ -410,23 +414,33 @@ fn failed() -> TurnResult {
     }
 }
 
-fn final_assistant(message: &Value) -> TurnResult {
+fn final_assistant(message: &Value, workflow: bool) -> TurnResult {
     let status = match message["stopReason"].as_str() {
         Some("stop" | "length") => TurnFinishStatus::Completed,
         Some("aborted") => TurnFinishStatus::Cancelled,
         _ => TurnFinishStatus::Failed,
     };
+    if status != TurnFinishStatus::Completed {
+        return TurnResult {
+            status,
+            text: String::new(),
+        };
+    }
+    let blocks = message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str());
+    if !workflow {
+        return TurnResult {
+            status,
+            text: blocks.collect(),
+        };
+    }
     let mut text = BoundedTurnText::default();
-    if status == TurnFinishStatus::Completed {
-        for text_block in message["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|block| block["type"] == "text")
-            .filter_map(|block| block["text"].as_str())
-        {
-            text.push(text_block);
-        }
+    for block in blocks {
+        text.push(block);
     }
     let (status, text) = text.finish(status);
     TurnResult { status, text }

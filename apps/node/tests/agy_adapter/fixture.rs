@@ -184,6 +184,16 @@ fn acp_worker() -> TestResult {
                         transport.text(SESSION_ID, "agent_message_chunk", "overflow")?;
                         transport.record(&json!({"fault_sent":true}))?;
                     }
+                    "workflow-text" | "workflow-text-limit" => {
+                        transport.wait_for_release()?;
+                        let text = "x".repeat(1024 * 1024);
+                        let chunks = if mode == "workflow-text" { 2 } else { 3 };
+                        for _ in 0..chunks {
+                            transport.text(SESSION_ID, "agent_message_chunk", &text)?;
+                        }
+                        transport.text(SESSION_ID, "agent_message_chunk", "end")?;
+                        transport.terminal(id, "end_turn")?;
+                    }
                     "frame-limit" => {
                         transport.wait_for_release()?;
                         transport

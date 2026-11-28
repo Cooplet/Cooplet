@@ -13,7 +13,7 @@ defineWorkflow({
     const [first, second] = await Promise.all([
       ctx.step("seed-a", async () => {
         appendFileSync("seed-a.count", "a");
-        return { seed: 21, precise };
+        return { seed: 21, precise, labels: { zeta: "first", alpha: "second" } };
       }),
       ctx.step("seed-b", async () => {
         appendFileSync("seed-b.count", "b");
@@ -22,6 +22,9 @@ defineWorkflow({
     ]);
     if (!Object.is(first.precise, precise)) {
       throw new Error("The checkpoint changed the IEEE-754 value");
+    }
+    if (Object.keys(first.labels).join(",") !== "zeta,alpha") {
+      throw new Error("The checkpoint changed object key order");
     }
     writeFileSync("before-effect", process.env.COOPLET_RUN_TOKEN_FILE ?? "");
     await gate("allow-effect");

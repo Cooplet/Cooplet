@@ -333,8 +333,10 @@ cooplet workflow run hello --params '{}'
 
 If the project already uses TypeScript, check the workflow with
 `tsc --noEmit -p .cooplet/tsconfig.json` using TypeScript 5.8 or later.
-Use `import type` for type-only imports and include the extension in relative
-imports such as `./helper.ts`.
+Use `import type` for type-only imports. Use the actual file extension in
+relative imports, such as `./helper.ts` for a TypeScript source file. The
+runtime resolves the literal path. TypeScript can type-check a `.js` specifier
+against a `.ts` source file.
 Run `cooplet workflow init` again after moving the project to a machine with
 a different Cooplet state directory. An optional `workflow.json` can set the
 relative entry file, title, description, and timeout in seconds.

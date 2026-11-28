@@ -29,6 +29,22 @@ fn registered_run(
 }
 
 #[test]
+fn expiring_an_effect_keeps_the_attempt_and_its_other_effects_open() -> TestResult {
+    let attempt = Attempt::new(RunId::generate()?, &WorkflowCredential::new()?);
+    let first = attempt.effect_admission();
+    let second = attempt.effect_admission();
+    first.expire();
+    assert!(first.is_expired());
+    assert!(!second.is_expired());
+    assert!(!attempt.admission.is_expired());
+    assert!(!*attempt.closing.borrow());
+    attempt.close();
+    assert!(second.is_expired());
+    assert!(attempt.effect_admission().is_expired());
+    Ok(())
+}
+
+#[test]
 fn an_unknown_effect_closes_only_its_attempt_even_when_the_writer_rolls_back() -> TestResult {
     let mut conn = Connection::open_in_memory()?;
     conn.execute_batch(MIGRATIONS[0].sql)?;

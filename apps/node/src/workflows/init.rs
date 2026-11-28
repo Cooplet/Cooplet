@@ -194,6 +194,7 @@ fn generated_tsconfig(declarations: &str, template: TsconfigTemplate) -> Result<
     if matches!(template, TsconfigTemplate::NodeEsm) {
         config["compilerOptions"]["verbatimModuleSyntax"] = json!(true);
     }
+    config.sort_all_objects();
     let body = format!(
         "{}\n",
         serde_json::to_string_pretty(&config).map_err(NodeError::internal)?

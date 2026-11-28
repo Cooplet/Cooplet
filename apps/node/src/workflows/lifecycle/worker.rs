@@ -1,12 +1,16 @@
 use std::{
+    collections::HashSet,
     fs, io,
     net::SocketAddr,
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     process::ExitStatus,
     time::Duration,
 };
 
-use cooplet_platform::{PrivateFs, ProcessHandle, SpawnError, TerminateOutcome, Termination};
+use cooplet_platform::{
+    PlatformError, PrivateFs, ProcessHandle, SpawnError, TerminateOutcome, Termination,
+};
 use cooplet_protocol::{RunId, TokenId, WorkflowRunState};
 use serde_json::json;
 use tokio::sync::watch;
@@ -280,41 +284,73 @@ pub(super) async fn unlink_token(state_dir: PathBuf, access: WorkflowAccess) -> 
     }
 }
 
-pub(crate) fn sweep_tokens(state_dir: &Path) -> Result<(), cooplet_platform::PlatformError> {
-    let path = token_root(state_dir);
-    let path = match PrivateFs::validate_private_dir(&path) {
-        Ok(path) => path,
-        Err(cooplet_platform::PlatformError::Io(error))
-            if error.kind() == io::ErrorKind::NotFound =>
-        {
-            return Ok(());
+/// Sweep revoked credentials. A root failure leaves all runs unverified,
+/// while a failure inside one owned run directory holds only that run.
+pub(crate) fn sweep_tokens(state_dir: &Path) -> Result<HashSet<RunId>, PlatformError> {
+    let state = PrivateFs::open_dir_nofollow(state_dir)?;
+    let root = match PrivateFs::open_dir_at(&state, "workflows")
+        .and_then(|workflows| PrivateFs::open_dir_at(&workflows, "tokens"))
+    {
+        Ok(root) => root,
+        Err(PlatformError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(HashSet::new());
         }
         Err(error) => return Err(error),
     };
-    let root = PrivateFs::open_dir_nofollow(&path)?;
+    let path = token_root(state_dir);
+    let root_identity = root.metadata()?;
+    verify_sweep_directory(&path, &root_identity)?;
+    let mut unverified = HashSet::new();
     for run in fs::read_dir(&path)? {
         let run = run?;
         let Ok(name) = run.file_name().into_string() else {
             continue;
         };
-        if RunId::parse(&name).is_err() {
+        let Ok(run_id) = RunId::parse(&name) else {
             continue;
+        };
+        if let Err(error) = sweep_run_tokens(&root, &run.path(), &run_id) {
+            tracing::warn!(%error, %run_id, "Could not verify workflow credential cleanup on startup");
+            unverified.insert(run_id);
         }
-        let directory = PrivateFs::open_dir_at(&root, &name)?;
-        let mut removed = false;
-        for file in fs::read_dir(run.path())? {
-            let file = file?;
-            let Ok(name) = file.file_name().into_string() else {
-                continue;
-            };
-            if is_token_artifact(&name) && file.file_type()?.is_file() {
-                removed |= PrivateFs::unlink_file_at(&directory, &name)?;
+    }
+    verify_sweep_directory(&path, &root_identity)?;
+    Ok(unverified)
+}
+
+fn sweep_run_tokens(root: &fs::File, path: &Path, run_id: &RunId) -> Result<(), PlatformError> {
+    let directory = PrivateFs::open_dir_at(root, run_id.as_str())?;
+    let identity = directory.metadata()?;
+    verify_sweep_directory(path, &identity)?;
+    let mut removed = false;
+    for file in fs::read_dir(path)? {
+        let file = file?;
+        let Ok(name) = file.file_name().into_string() else {
+            continue;
+        };
+        if is_token_artifact(&name) {
+            if !file.file_type()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "A workflow credential artifact is not a regular file",
+                )
+                .into());
             }
+            removed |= PrivateFs::unlink_file_at(&directory, &name)?;
         }
-        if removed {
-            directory.sync_all()?;
-        }
-        let _ = PrivateFs::remove_dir_at(&root, &name);
+    }
+    if removed {
+        directory.sync_all()?;
+    }
+    verify_sweep_directory(path, &identity)?;
+    let _ = PrivateFs::remove_dir_at(root, run_id.as_str());
+    Ok(())
+}
+
+fn verify_sweep_directory(path: &Path, opened: &fs::Metadata) -> Result<(), PlatformError> {
+    let actual = fs::symlink_metadata(path)?;
+    if !actual.is_dir() || (actual.dev(), actual.ino()) != (opened.dev(), opened.ino()) {
+        return Err(PlatformError::PathReplaced);
     }
     Ok(())
 }
@@ -382,8 +418,35 @@ mod tests {
             fs::metadata(&second_path)?.permissions().mode() & 0o777,
             0o600
         );
-        sweep_tokens(&scratch.0)?;
+        assert!(sweep_tokens(&scratch.0)?.is_empty());
         assert!(!second_path.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_preserves_unowned_files_and_rejects_untrusted_roots()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let run_id = RunId::generate()?;
+        let scratch = Scratch(PrivateFs::ensure_private_dir(
+            &std::env::temp_dir().join(run_id.as_str()),
+        )?);
+        assert!(sweep_tokens(&scratch.0)?.is_empty());
+        let credential = WorkflowCredential::new()?;
+        let token = write_token(&scratch.0, &run_id, &credential)?;
+        let directory = token
+            .parent()
+            .ok_or("Expected a workflow credential directory")?;
+        let unowned = directory.join("unrelated.txt");
+        fs::write(&unowned, "unrelated")?;
+        let root = token_root(&scratch.0);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500))?;
+        let rejected = sweep_tokens(&scratch.0);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        assert!(rejected.is_err());
+        assert!(token.try_exists()?);
+        assert!(sweep_tokens(&scratch.0)?.is_empty());
+        assert!(!token.try_exists()?);
+        assert_eq!(fs::read_to_string(unowned)?, "unrelated");
         Ok(())
     }
 }

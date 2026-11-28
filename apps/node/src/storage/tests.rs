@@ -491,6 +491,69 @@ async fn blocked_workflow_survives_gc_until_cleanup_is_verified() -> TestResult 
 }
 
 #[tokio::test]
+async fn startup_token_cleanup_blocks_only_the_unverifiable_workflow() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = Scratch::new()?;
+    let node = scratch.start().await?;
+    let blocked = RunId::generate()?;
+    let healthy = RunId::generate()?;
+    let workflow_root = PrivateFs::ensure_private_dir(&node.state_dir.join("workflows"))?;
+    let tokens = PrivateFs::ensure_private_dir(&workflow_root.join("tokens"))?;
+    let token_name = format!("{}.token", cooplet_protocol::TokenId::generate()?);
+    let blocked_directory = PrivateFs::ensure_private_dir(&tokens.join(blocked.as_str()))?;
+    let healthy_directory = PrivateFs::ensure_private_dir(&tokens.join(healthy.as_str()))?;
+    for path in [&blocked_directory, &healthy_directory] {
+        PrivateFs::write_private_file_atomic(path, &token_name, b"revoked")?;
+    }
+    let runs = [blocked.clone(), healthy.clone()];
+    node.engine.db().write_sqlite(move |tx| {
+        for id in runs {
+            tx.execute(
+                "INSERT INTO workflow_runs(run_id, workflow_name, entry_path, workspace_dir,
+                     initiator_actor_id, state, error_json, started_at_ms, updated_at_ms, expires_at_ms)
+                 VALUES (?1,'sample','/example/main.ts','/example','operator','interrupted',?2,0,0,0)",
+                params![
+                    id.as_str(),
+                    r#"{"code":"cleanup_unverified","detail":"process_cleanup_unverified","worker_cleanup_confirmed":true}"#,
+                ],
+            )?;
+        }
+        Ok(WriteOutcome::new(()))
+    }).await?;
+    let reads = node.engine.reads();
+    let finished = |blocked: RunId, healthy: RunId| {
+        reads.read(move |conn| {
+            let query = |id: &RunId| {
+                conn.query_row(
+                    "SELECT finished_at_ms FROM workflow_runs WHERE run_id = ?1",
+                    [id.as_str()],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+            };
+            Ok((query(&blocked)?, query(&healthy)?))
+        })
+    };
+
+    fs::set_permissions(&blocked_directory, fs::Permissions::from_mode(0o500))?;
+    let recovered = super::recover(&node.engine, 1, &node.state_dir).await;
+    fs::set_permissions(&blocked_directory, fs::Permissions::from_mode(0o700))?;
+    recovered?;
+    assert!(blocked_directory.join(&token_name).try_exists()?);
+    assert!(!healthy_directory.join(&token_name).try_exists()?);
+    assert_eq!(
+        finished(blocked.clone(), healthy.clone()).await?,
+        (None, Some(1))
+    );
+
+    super::recover(&node.engine, 2, &node.state_dir).await?;
+    assert!(!blocked_directory.join(&token_name).try_exists()?);
+    assert_eq!(finished(blocked, healthy).await?, (Some(2), Some(1)));
+    node.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn pending_launch_without_pid_requires_reboot_proof_and_keeps_command_receipts() -> TestResult
 {
     let scratch = Scratch::new()?;

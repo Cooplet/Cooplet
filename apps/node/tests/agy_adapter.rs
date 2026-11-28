@@ -1054,6 +1054,49 @@ async fn post_ack_fault_waits_for_submit_exit_before_emitting_unknown() -> TestR
 }
 
 #[tokio::test]
+async fn workflow_turn_uses_completion_budget_without_faulting_the_acp_stream() -> TestResult {
+    for (mode, expected, length) in [
+        ("workflow-text", TurnFinishStatus::Completed, 2 * 1024 * 1024 + 3),
+        ("workflow-text-limit", TurnFinishStatus::ResultTooLarge, 0),
+    ] {
+        let tree = Tree::new()?;
+        tree.mode(mode)?;
+        let adapter = AgyAdapter::new(tree.config());
+        let owner = Arc::new(Spawner::new(tree.0.clone()));
+        let mut session = adapter
+            .create_or_resume(open_request(&tree, owner.clone(), SessionOpenMode::Create)?)
+            .await?;
+        let key = cooplet_protocol::OperationId::generate()?.to_string();
+        let mut request = turn(direct(AuthorKind::Service, "workflow turn", false)?, &key);
+        request.message_id = None;
+        assert!(matches!(
+            adapter.submit_turn(&session.handle, request).await,
+            SubmitOutcome::Accepted { native_turn_id: None }
+        ));
+        assert!(matches!(
+            event(&mut session, 1).await?,
+            AdapterEventKind::StateChanged(ParticipantRuntimeState::Working)
+        ));
+        tree.release()?;
+        let completion = event(&mut session, 2).await?;
+        let AdapterEventKind::TurnCompleted { status, operation_key, text, structured: None, .. } = completion else {
+            return Err("Expected a bounded Agy workflow completion".into());
+        };
+        assert_eq!(status, expected);
+        assert_eq!(operation_key.as_deref(), Some(key.as_str()));
+        assert_eq!(text.len(), length);
+        if length != 0 {
+            assert!(text.ends_with("end"));
+        }
+        assert!(matches!(
+            event(&mut session, 3).await?,
+            AdapterEventKind::StateChanged(ParticipantRuntimeState::Idle)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn explicit_stop_closes_stdin_while_a_submit_outcome_waits() -> TestResult {
     for mode in ["cancel", "permission"] {
         let tree = Tree::new()?;

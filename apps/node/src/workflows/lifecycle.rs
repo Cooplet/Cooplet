@@ -121,6 +121,12 @@ impl Attempt {
         self.closing.send_replace(true);
     }
 
+    fn effect_admission(&self) -> AdmissionGuard {
+        // A transport can expire its own submission after disconnect.
+        // Cancelling the parent still fences every effect in this attempt.
+        self.admission.with_limit(Duration::MAX)
+    }
+
     fn request_stop(&self, reason: StopRequest) {
         self.close();
         self.stop.send_if_modified(|prior| {
@@ -530,7 +536,7 @@ impl WorkflowService {
                 "The workflow attempt is closing",
             ))
         } else {
-            Ok(attempt.admission.clone())
+            Ok(attempt.effect_admission())
         }
     }
 

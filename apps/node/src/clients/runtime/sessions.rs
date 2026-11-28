@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use cooplet_protocol::{OperationId, ParticipantId, ParticipantState};
+use cooplet_protocol::{ParticipantId, ParticipantState};
 use cooplet_storage::{StorageError, WriteOutcome};
 use futures_util::FutureExt;
 use serde_json::Value;
@@ -21,7 +21,7 @@ use super::{
 };
 use crate::clients::{
     AdapterCapabilities, AdapterEvent, AdapterEventKind, ClientAdapter, ParticipantRuntimeState,
-    SessionHandle, SubmitOutcome, SubmitTurnRequest, TurnFinishStatus,
+    SessionHandle, SubmitOutcome, SubmitTurnRequest, TurnFinishStatus, is_workflow_turn,
 };
 
 const MAX_EARLY_EVENTS: usize = 256;
@@ -160,7 +160,7 @@ impl Run {
                 expected == actual && key.is_none_or(|key| key == self.operation_key)
             }
             (_, _, Some(key)) => key == self.operation_key,
-            (None, None, None) => OperationId::parse(&self.operation_key).is_err(),
+            (None, None, None) => !is_workflow_turn(&self.operation_key),
             _ => false,
         }
     }
@@ -365,7 +365,7 @@ impl LiveSession {
                 }
             }
             Phase::Running(run) => {
-                if OperationId::parse(&run.operation_key).is_ok() {
+                if is_workflow_turn(&run.operation_key) {
                     completion = completion.filter(|completion| {
                         run.matches_completion(
                             completion.native_turn_id.as_deref(),
@@ -491,7 +491,7 @@ impl SubmitSlot {
                 return Ok(SubmitOutcome::Expired);
             }
             started.store(true, Ordering::Relaxed);
-            let timeout = if OperationId::parse(&request.operation_key).is_ok() {
+            let timeout = if is_workflow_turn(&request.operation_key) {
                 std::time::Duration::from_millis(admission.remaining_ms().unwrap_or(0))
                     .min(SUBMIT_ACK_TIMEOUT)
             } else {
@@ -583,7 +583,7 @@ impl SubmitSlot {
         match outcome {
             SubmitOutcome::Accepted { native_turn_id } => {
                 let mut run = Run::new(operation_key, native_turn_id.clone());
-                if OperationId::parse(&run.operation_key).is_ok() {
+                if is_workflow_turn(&run.operation_key) {
                     early_completions.retain_mut(|completion| run.correlate_completion(completion));
                 } else {
                     for completion in &mut early_completions {
@@ -616,7 +616,7 @@ impl SubmitSlot {
             }
             SubmitOutcome::AwaitingApproval(_) => {
                 state.apply_approval_ack(self.submitted_after_seq, approval_current);
-                if OperationId::parse(&operation_key).is_ok() && !approval_current {
+                if is_workflow_turn(&operation_key) && !approval_current {
                     // A missing or failed approval snapshot must not make the
                     // queue spin against the same native denial. An observed
                     // Idle after submit can prove prompt admission reopened.
@@ -678,7 +678,7 @@ fn explicitly_confirmed(
     mut completions: Vec<DeferredTurnCompletion>,
     key: &str,
 ) -> Vec<DeferredTurnCompletion> {
-    if OperationId::parse(key).is_err() {
+    if !is_workflow_turn(key) {
         return Vec::new();
     }
     completions.retain(|completion| completion.operation_key.as_deref() == Some(key));

@@ -394,7 +394,10 @@ async fn workflow_resume_replays_checkpoints_and_the_turn_receipt() -> Test {
     let status = status_until(&client, &id, "completed").await?;
     assert_eq!(
         status["result"]["first"],
-        json!({"seed":21, "precise":1.8972629168558235e-25})
+        json!({
+            "seed": 21, "precise": 1.8972629168558235e-25,
+            "labels": {"zeta": "first", "alpha": "second"}
+        })
     );
     assert_eq!(status["result"]["second"], Value::Null);
     assert!(

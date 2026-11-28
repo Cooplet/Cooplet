@@ -249,8 +249,44 @@ struct Turn {
     id: u64,
     first_write: Arc<OnceLock<std::time::Instant>>,
     operation_key: String,
-    text: crate::clients::BoundedTurnText,
+    text: TurnText,
     cancellation: Option<oneshot::Sender<StopOutcome>>,
+}
+
+enum TurnText {
+    Delivery(String),
+    Workflow(crate::clients::BoundedTurnText),
+}
+
+impl TurnText {
+    fn new(operation_key: &str) -> Self {
+        if crate::clients::is_workflow_turn(operation_key) {
+            Self::Workflow(crate::clients::BoundedTurnText::default())
+        } else {
+            Self::Delivery(String::new())
+        }
+    }
+
+    fn push(&mut self, text: &str) -> Result<(), Fault> {
+        const MAX_DELIVERY_TEXT_BYTES: usize = 2 * 1024 * 1024;
+        match self {
+            Self::Delivery(output) => {
+                if text.len() > MAX_DELIVERY_TEXT_BYTES - output.len() {
+                    return Err(Fault::TextLimit);
+                }
+                output.push_str(text);
+            }
+            Self::Workflow(output) => output.push(text),
+        }
+        Ok(())
+    }
+
+    fn finish(self, status: TurnFinishStatus) -> (TurnFinishStatus, String) {
+        match self {
+            Self::Delivery(text) => (status, text),
+            Self::Workflow(output) => output.finish(status),
+        }
+    }
 }
 
 impl Actor {
@@ -350,8 +386,8 @@ impl Actor {
                 self.turn = Some(Turn {
                     id,
                     first_write: pending.started.clone(),
+                    text: TurnText::new(&request.operation_key),
                     operation_key: request.operation_key,
-                    text: crate::clients::BoundedTurnText::default(),
                     cancellation: None,
                 });
                 wire.pump_write(pending, |frame| {
@@ -485,7 +521,7 @@ impl Actor {
             && content["type"] == "text"
             && let Some(text) = content["text"].as_str()
         {
-            turn.text.push(text);
+            turn.text.push(text)?;
         }
         Ok(())
     }
@@ -506,7 +542,7 @@ impl Actor {
             },
             Err(code) => {
                 tracing::warn!(rpc_code = code, "Agy prompt failed after handoff");
-                turn.text = crate::clients::BoundedTurnText::default();
+                turn.text = TurnText::new(&turn.operation_key);
                 TurnFinishStatus::Failed
             }
         };

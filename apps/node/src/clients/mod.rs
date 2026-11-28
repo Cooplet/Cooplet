@@ -422,6 +422,12 @@ pub enum TurnFinishStatus {
     ResultTooLarge,
 }
 
+/// Workflow turn keys are Node-wide journal operation IDs. Delivery and
+/// thread injection use their message or delivery IDs instead.
+pub(crate) fn is_workflow_turn(operation_key: &str) -> bool {
+    cooplet_protocol::OperationId::parse(operation_key).is_ok()
+}
+
 pub(crate) struct BoundedTurnText(Option<String>);
 
 impl Default for BoundedTurnText {
