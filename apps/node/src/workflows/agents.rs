@@ -28,7 +28,7 @@ use crate::{
     error::{NodeError, Result},
     http::{Caller, Json, NodeState, OptionalJson, Path, Tasks, idempotency_key},
     operations::{Operation, ReceiptLookup},
-    workflows::{PendingOperation, pending_operation},
+    workflows::{PendingOperation, lifecycle::WorkflowAttemptFence, pending_operation},
 };
 
 mod journal;
@@ -37,7 +37,7 @@ mod turns;
 pub(crate) use journal::{
     AgentTurnResult, TurnCompletion, on_turn_completed, recover_run_once, verify_owned,
 };
-pub(crate) use journal::{TurnWork, settle_problem, unavailable};
+pub(crate) use journal::{TurnDispatch, TurnWork, settle_problem, unavailable};
 pub(crate) use turns::{
     QueuedWorkflowTurn, check_schema, expire_workflow_message, find_workflow_queue,
     finish_queued_for_run, finish_queued_problem,
@@ -148,7 +148,11 @@ impl AgentSpawnInput {
         Ok(())
     }
 
-    fn into_request(self, structured_output: bool) -> WorkflowOpenRequest {
+    fn into_request(
+        self,
+        structured_output: bool,
+        fence: Option<WorkflowAttemptFence>,
+    ) -> WorkflowOpenRequest {
         WorkflowOpenRequest {
             create: CreateAgentRequest {
                 template_id: self.template_id,
@@ -159,6 +163,7 @@ impl AgentSpawnInput {
             },
             ephemeral: self.ephemeral,
             structured_output,
+            fence,
         }
     }
 }
@@ -264,12 +269,13 @@ async fn run_once_effect(
         .delivery
         .check_workflow_attachments(&access, &turn.attachments)
         .await?;
+    let fence = state.workflows.attempt_fence(&access).await;
     let opened = state
         .agents
         .open_workflow(
             &access,
             &op,
-            spawn.into_request(turn.output_schema.is_some()),
+            spawn.into_request(turn.output_schema.is_some(), fence),
             &admission,
             Some(reserved),
         )
@@ -285,18 +291,21 @@ async fn run_once_effect(
         }
         Err(error) => return Err(error),
     };
-    let result = execute_direct(&state, &access, &op, participant.clone(), turn, admission).await;
-    if let Err(error) = result {
-        journal::settle_problem(
+    if let Err(error) =
+        execute_direct(&state, &access, &op, participant.clone(), turn, admission).await
+        && let Err(settle_error) = journal::settle_problem(
             &state.operations,
             &state.workflows,
             &access,
             op.clone(),
             error,
         )
-        .await?;
+        .await
+    {
+        tracing::warn!(%settle_error, operation_id = %op.id, "Could not settle the run-once turn");
+        return Ok(recover_run_once_cleanup(&state, &access, op.id).await);
     }
-    let clean = state
+    match state
         .agents
         .cleanup_workflow_participant(
             &access.run_id,
@@ -304,12 +313,29 @@ async fn run_once_effect(
             WorkflowAgentCleanup::Terminal,
             true,
         )
-        .await?;
-    if !clean {
-        turns::interrupt_cleanup(&state, &access).await?;
-        return Ok(pending_operation(op.id));
+        .await
+    {
+        Ok(true) => (),
+        Ok(false) => return Ok(recover_run_once_cleanup(&state, &access, op.id).await),
+        Err(error) => {
+            tracing::warn!(%error, operation_id = %op.id, "Could not confirm run-once agent cleanup");
+            return Ok(recover_run_once_cleanup(&state, &access, op.id).await);
+        }
     }
     receipt_response(state.operations.lookup_state(&op).await?)
+}
+
+async fn recover_run_once_cleanup(
+    state: &NodeState,
+    access: &WorkflowAccess,
+    operation: OperationId,
+) -> Response {
+    // The saved candidate remains pending until cleanup is verified. The
+    // lifecycle supervisor takes over even if the preceding writer failed.
+    if let Err(error) = turns::interrupt_cleanup(state, access).await {
+        tracing::warn!(%error, operation_id = %operation, "Could not persist run-once cleanup intent");
+    }
+    pending_operation(operation)
 }
 
 #[utoipa::path(
@@ -333,12 +359,13 @@ pub(crate) async fn spawn(
     let tasks = state.tasks.clone();
     let (reserved, admitted) = oneshot::channel();
     respond_after_reservation(tasks, admitted, async move {
+        let fence = state.workflows.attempt_fence(&access).await;
         match state
             .agents
             .open_workflow(
                 &access,
                 &op,
-                input.into_request(false),
+                input.into_request(false, fence),
                 &admission,
                 Some(reserved),
             )
@@ -416,13 +443,18 @@ pub(crate) async fn send(
             };
             match state
                 .delivery
-                .send_workflow(access.clone(), &key, request, &admission)
+                .send_workflow(
+                    access.clone(),
+                    &key,
+                    request,
+                    &admission,
+                    state.workflows.attempt_fence(&access).await,
+                )
                 .await
             {
                 Ok(receipt) => Ok(ResponseJson(receipt)),
                 Err(error) if error.code() == ErrorCode::DeliveryUnknown => {
                     turns::interrupt_cleanup(&state, &access).await?;
-                    state.workflows.interrupt(&access).await;
                     Err(error)
                 }
                 Err(error) => Err(error),
@@ -453,13 +485,18 @@ pub(crate) async fn stop(
         .run(async move {
             match state
                 .agents
-                .stop_workflow(access.clone(), &key, participant, &admission)
+                .stop_workflow(
+                    access.clone(),
+                    &key,
+                    participant,
+                    &admission,
+                    state.workflows.attempt_fence(&access).await,
+                )
                 .await
             {
                 Ok(response) => Ok(ResponseJson(response)),
                 Err(error) if error.code() == ErrorCode::DeliveryUnknown => {
                     turns::interrupt_cleanup(&state, &access).await?;
-                    state.workflows.interrupt(&access).await;
                     Err(error)
                 }
                 Err(error) => Err(error),

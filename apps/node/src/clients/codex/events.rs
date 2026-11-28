@@ -8,13 +8,12 @@ use tokio::sync::{mpsc, watch};
 
 use super::approvals::{Approvals, NativeRequestId};
 use crate::clients::{
-    AdapterEvent, AdapterEventKind, ApprovalWait, ApprovalWaitKind,
+    AdapterEvent, AdapterEventKind, ApprovalWait, ApprovalWaitKind, BoundedTurnText,
     ParticipantRuntimeState as State, TurnFinishStatus,
 };
 
 const MAX_TURNS: usize = 16;
 const RECENT_TURNS: usize = 128;
-const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_DEFERRED: usize = 64;
 
 pub(super) type ProtocolResult<T> = Result<T, &'static str>;
@@ -67,8 +66,8 @@ struct Turn {
 
 #[derive(Default)]
 struct Answer {
-    final_text: Option<String>,
-    unclassified: Option<String>,
+    final_text: Option<BoundedTurnText>,
+    unclassified: Option<BoundedTurnText>,
 }
 
 struct Submitted {
@@ -455,13 +454,13 @@ impl Observations {
     }
 
     fn emit_completion(&mut self, completion: Completion) -> ProtocolResult<()> {
-        let text = completion
+        let (mut status, text) = completion
             .turn
             .answer
             .final_text
             .or(completion.turn.answer.unclassified)
-            .unwrap_or_default();
-        let mut status = completion.status;
+            .unwrap_or_default()
+            .finish(completion.status);
         let structured = if status == TurnFinishStatus::Completed && completion.turn.schema {
             match serde_json::from_str(&text) {
                 Ok(value) => Some(value),
@@ -510,10 +509,9 @@ impl Answer {
         let text = item["text"]
             .as_str()
             .ok_or("invalid_native_agent_message")?;
-        if text.len() > MAX_TEXT_BYTES {
-            return Err("native_answer_limit");
-        }
-        *slot = Some(text.to_owned());
+        let mut retained = BoundedTurnText::default();
+        retained.push(text);
+        *slot = Some(retained);
         Ok(())
     }
 }

@@ -333,10 +333,15 @@ cooplet workflow run hello --params '{}'
 
 If the project already uses TypeScript, check the workflow with
 `tsc --noEmit -p .cooplet/tsconfig.json` using TypeScript 5.8 or later.
+Use `import type` for type-only imports and include the extension in relative
+imports such as `./helper.ts`.
 Run `cooplet workflow init` again after moving the project to a machine with
 a different Cooplet state directory. An optional `workflow.json` can set the
 relative entry file, title, description, and timeout in seconds.
 An `input_schema` declaration produces an unsupported-schema error in v0.
+
+When `node run` reports an incompatible development database, use a fresh
+`--state-dir`. Node checks the stored schema before opening the writer.
 
 The start command prints a run ID. Use it in the following commands:
 

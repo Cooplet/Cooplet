@@ -5619,7 +5619,7 @@
           "400": {
             "description": "Invalid question.",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -5629,7 +5629,7 @@
           "401": {
             "description": "Invalid workflow credential.",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -5639,7 +5639,7 @@
           "403": {
             "description": "The run cannot ask this question.",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -5659,7 +5659,7 @@
           "409": {
             "description": "Conflicting key or expired question.",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }
@@ -5679,7 +5679,7 @@
           "503": {
             "description": "Service unavailable or delivery unknown.",
             "content": {
-              "application/json": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProblemDetails"
                 }

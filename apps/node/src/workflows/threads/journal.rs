@@ -16,7 +16,10 @@ use crate::{
     http::NodeState,
     now_ms,
     operations::{Operation, OperationGuard, ReceiptLookup},
-    workflows::{lifecycle::interrupt_in_tx, publish_operation_finished},
+    workflows::{
+        lifecycle::{WorkflowAttemptFence, interrupt_in_tx},
+        publish_operation_finished,
+    },
 };
 
 pub(super) enum JournalEntry {
@@ -55,6 +58,20 @@ impl From<NodeError> for EffectError {
 }
 
 pub(super) type EffectResult = std::result::Result<Value, EffectError>;
+
+/// HTTP 401 on a scoped Node route signals rejection of the local run token.
+/// Hub authorization is independent and cannot invalidate that token.
+pub(super) fn hub_problem(error: NodeError) -> NodeError {
+    if error.0.status == ErrorCode::Unauthorized.status() {
+        NodeError::new(
+            ErrorCode::Forbidden,
+            "The Hub rejected the workflow authorization",
+        )
+        .with_extension("reason", "hub_authorization_rejected")
+    } else {
+        error
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Dispatch {
@@ -198,14 +215,19 @@ pub(super) async fn rpc(
     operation: NodeRpcOperation,
     admission: &AdmissionGuard,
 ) -> Result<Result<NodeRpcResult>> {
-    let caller = state.bridge.workflow_caller(&access.run_id).await?;
+    let caller = state
+        .bridge
+        .workflow_caller(&access.run_id)
+        .await
+        .map_err(hub_problem)?;
     let reply = state
         .bridge
         .request_with_admission(caller, operation, admission.clone())
-        .await?;
+        .await
+        .map_err(hub_problem)?;
     Ok(match reply.outcome {
         NodeRpcOutcome::Result { result } => Ok(result),
-        NodeRpcOutcome::Problem { problem } => Err(NodeError(Box::new(problem))),
+        NodeRpcOutcome::Problem { problem } => Err(hub_problem(NodeError(Box::new(problem)))),
     })
 }
 
@@ -339,7 +361,13 @@ pub(super) async fn complete(
         Ok(value) => Ok(value.clone()),
         Err(error) => Err(error.0.clone()),
     };
-    let interrupted = state
+    let stop_attempt = interrupt_run && lost;
+    let fence = if stop_attempt {
+        state.workflows.attempt_fence(access).await
+    } else {
+        None
+    };
+    state
         .operations
         .finalize(move |tx| {
             let now = now_ms().map_err(NodeError::from)?;
@@ -351,42 +379,37 @@ pub(super) async fn complete(
                 Err(problem) => operation.fail(tx, now, &NodeError(problem.clone()))?,
             }
             let event = publish_operation_finished(tx, &caller.run_id, &operation.id, now)?;
-            let interrupted = interrupt_run && lost && interrupt_if_active(tx, &caller, now)?;
-            Ok(WriteOutcome::with_events(interrupted, vec![event]))
+            if stop_attempt {
+                interrupt_if_active(tx, &caller, now, fence.as_ref())?;
+            }
+            Ok(WriteOutcome::with_events((), vec![event]))
         })
         .await?;
-    if interrupted {
-        state.workflows.interrupt(access).await;
-    }
     result
 }
 
 async fn interrupt(state: &NodeState, access: &WorkflowAccess) -> Result<()> {
     let caller = access.clone();
-    let interrupted = state
+    let fence = state.workflows.attempt_fence(access).await;
+    state
         .operations
         .finalize(move |tx| {
             let now = now_ms().map_err(NodeError::from)?;
-            Ok(WriteOutcome::new(interrupt_if_active(tx, &caller, now)?))
+            interrupt_if_active(tx, &caller, now, fence.as_ref())?;
+            Ok(WriteOutcome::new(()))
         })
-        .await?;
-    if interrupted {
-        state.workflows.interrupt(access).await;
-    }
-    Ok(())
+        .await
 }
 
 fn interrupt_if_active(
     tx: &rusqlite::Transaction<'_>,
     access: &WorkflowAccess,
     now: i64,
-) -> Result<bool> {
+    fence: Option<&WorkflowAttemptFence>,
+) -> Result<()> {
     match access.require_active(tx, now) {
-        Ok(()) => {
-            interrupt_in_tx(tx, access, now)?;
-            Ok(true)
-        }
-        Err(error) if error.code() == ErrorCode::Unauthorized => Ok(false),
+        Ok(()) => interrupt_in_tx(tx, access, now, fence),
+        Err(error) if error.code() == ErrorCode::Unauthorized => Ok(()),
         Err(error) => Err(error),
     }
 }
@@ -397,4 +420,29 @@ fn unknown(id: &OperationId) -> NodeError {
         "The Hub could not confirm the workflow operation",
     )
     .with_extension("operation_id", id.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_authorization_failure_does_not_look_like_a_stale_run_token() {
+        let unauthorized = || NodeError::new(ErrorCode::Unauthorized, "Unauthorized");
+        assert!(matches!(
+            EffectError::from(unauthorized()),
+            EffectError::Stale(_)
+        ));
+        assert!(matches!(
+            EffectError::from(hub_problem(unauthorized())),
+            EffectError::Failed(error) if error.code() == ErrorCode::Forbidden
+        ));
+        assert!(matches!(
+            EffectError::from(hub_problem(NodeError::new(
+                ErrorCode::DeliveryUnknown,
+                "Unknown"
+            ))),
+            EffectError::Unconfirmed
+        ));
+    }
 }

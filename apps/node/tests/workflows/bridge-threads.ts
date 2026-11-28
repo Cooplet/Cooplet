@@ -47,6 +47,12 @@ defineWorkflow({
       throw new Error("A stale expected pin version was accepted");
     });
     const posts = await ctx.step("read", (step) => step.threads.read(thread_id, { since: 0 }));
-    return { thread_id, pin: updatedPin, uploaded: [inline, file], posts };
+    return {
+      thread_id,
+      pin: updatedPin,
+      uploaded: [inline, file],
+      posts,
+      large_output: "x".repeat(300 * 1024),
+    };
   },
 });

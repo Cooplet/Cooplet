@@ -53,6 +53,11 @@ pub(crate) struct TurnCompletion<'a> {
     pub structured: Option<&'a Value>,
 }
 
+pub(crate) enum TurnDispatch {
+    Settled,
+    RetryWhenIdle,
+}
+
 pub(crate) struct TurnWork {
     pub(crate) access: WorkflowAccess,
     pub(crate) operation: Operation,
@@ -60,6 +65,7 @@ pub(crate) struct TurnWork {
     pub(crate) input: TurnInput,
     pub(crate) output_schema: Option<Value>,
     pub(crate) admission: AdmissionGuard,
+    pub(crate) queued: bool,
 }
 
 impl TurnWork {
@@ -70,7 +76,7 @@ impl TurnWork {
         ops: &OperationBook,
         live: Arc<LiveSession>,
         mut slot: SubmitSlot,
-    ) -> Result<()> {
+    ) -> Result<TurnDispatch> {
         let mut disconnected = live.workflow_disconnect();
         let mut uncertain = db.subscribe_uncertain_commits();
         let mut completions = ops.subscribe_workflow_completions();
@@ -120,8 +126,22 @@ impl TurnWork {
             .await;
         slot.finish(&outcome, approval.unwrap_or(false)).await;
 
+        if self.queued
+            && matches!(
+                outcome,
+                SubmitOutcome::Busy | SubmitOutcome::AwaitingApproval(_)
+            )
+        {
+            // These outcomes prove this submission did not take effect. The
+            // queue owner can restore the same item with its original deadline.
+            return Ok(TurnDispatch::RetryWhenIdle);
+        }
         let problem = match outcome {
-            SubmitOutcome::Accepted { .. } | SubmitOutcome::AwaitingApproval(_) => None,
+            SubmitOutcome::Accepted { .. } => None,
+            SubmitOutcome::AwaitingApproval(_) => Some(NodeError::new(
+                ErrorCode::AwaitingApproval,
+                "The workflow agent is awaiting approval",
+            )),
             SubmitOutcome::Unknown(_) => Some(unknown_turn("turn_intake_unconfirmed")),
             SubmitOutcome::Busy => Some(NodeError::new(
                 ErrorCode::ParticipantBusy,
@@ -138,12 +158,12 @@ impl TurnWork {
         };
         if let Some(problem) = problem {
             settle_problem(ops, workflows, &lifecycle_access, op, problem).await?;
-            return Ok(());
+            return Ok(TurnDispatch::Settled);
         }
 
         let outcome = loop {
             if ops.workflow_turn_is_settled(&operation.id).await? {
-                return Ok(());
+                return Ok(TurnDispatch::Settled);
             }
             let reason = tokio::select! {
                 biased;
@@ -159,7 +179,7 @@ impl TurnWork {
             }
         };
         settle_problem(ops, workflows, &access, operation, unknown_turn(outcome)).await?;
-        Ok(())
+        Ok(TurnDispatch::Settled)
     }
 }
 
@@ -169,15 +189,17 @@ pub(crate) async fn on_turn_completed(ops: &OperationBook, event: TurnCompletion
     };
     let participant = event.participant_id.clone();
     let generation = event.generation;
-    let result = AgentTurnResult {
-        status: match event.status {
-            TurnFinishStatus::Completed => AgentTurnStatus::Completed,
-            TurnFinishStatus::Failed => AgentTurnStatus::Failed,
-            TurnFinishStatus::Cancelled => AgentTurnStatus::Cancelled,
-        },
+    let status = match event.status {
+        TurnFinishStatus::Completed => Some(AgentTurnStatus::Completed),
+        TurnFinishStatus::Failed => Some(AgentTurnStatus::Failed),
+        TurnFinishStatus::Cancelled => Some(AgentTurnStatus::Cancelled),
+        TurnFinishStatus::ResultTooLarge => None,
+    };
+    let result = status.map(|status| AgentTurnResult {
+        status,
         text: event.text.to_owned(),
         structured: event.structured.cloned(),
-    };
+    });
     let wake = operation_id.clone();
     let recorded = ops
         .finalize(move |tx| {
@@ -202,24 +224,25 @@ pub(crate) async fn on_turn_completed(ops: &OperationBook, event: TurnCompletion
                 return Ok(WriteOutcome::new(false));
             };
             let run_id = RunId::parse(&run_id).map_err(NodeError::from)?;
-            let (value, error) =
-                if json_encoded_len(&result).map_err(NodeError::internal)? <= MAX_RESULT_BYTES {
-                    (
-                        Some(serde_json::to_string(&result).map_err(NodeError::internal)?),
-                        None,
-                    )
-                } else {
-                    let error = NodeError::new(
-                        ErrorCode::InvalidRequest,
-                        "The turn result exceeds the workflow result limit",
-                    )
-                    .with_extension("reason", "result_too_large")
-                    .with_extension("limit_bytes", MAX_RESULT_BYTES);
-                    (
-                        None,
-                        Some(serialize_problem(&error.0).map_err(NodeError::internal)?),
-                    )
-                };
+            let (value, error) = if let Some(result) = &result
+                && json_encoded_len(result).map_err(NodeError::internal)? <= MAX_RESULT_BYTES
+            {
+                (
+                    Some(serde_json::to_string(result).map_err(NodeError::internal)?),
+                    None,
+                )
+            } else {
+                let error = NodeError::new(
+                    ErrorCode::InvalidRequest,
+                    "The turn result exceeds the workflow result limit",
+                )
+                .with_extension("reason", "result_too_large")
+                .with_extension("limit_bytes", MAX_RESULT_BYTES);
+                (
+                    None,
+                    Some(serialize_problem(&error.0).map_err(NodeError::internal)?),
+                )
+            };
             let notices = record_result(
                 tx,
                 &operation_id,
@@ -291,6 +314,11 @@ pub(crate) async fn settle_problem(
 ) -> Result<()> {
     let access_in_tx = access.clone();
     let unknown = problem.code() == ErrorCode::DeliveryUnknown;
+    let fence = if unknown {
+        workflows.attempt_fence(access).await
+    } else {
+        None
+    };
     let interrupted = ops.finalize(move |tx| {
         let now = now_ms().map_err(NodeError::from)?;
         let problem = serialize_problem(&problem.0).map_err(NodeError::internal)?;
@@ -315,14 +343,14 @@ pub(crate) async fn settle_problem(
             Err(error) => return Err(error.into()),
         };
         if active {
-            interrupt_in_tx(tx, &access_in_tx, now)?;
+            interrupt_in_tx(tx, &access_in_tx, now, fence.as_ref())?;
         }
         Ok(WriteOutcome::with_events(active, vec![notice]))
-    }).await?;
-    if interrupted {
+    }).await;
+    if unknown && !matches!(interrupted, Ok(false)) {
         workflows.interrupt(access).await;
     }
-    Ok(())
+    interrupted.map(|_| ())
 }
 
 pub(crate) fn recover_run_once(

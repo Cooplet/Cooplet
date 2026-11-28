@@ -28,9 +28,14 @@ use crate::{
 mod store;
 mod worker;
 
+#[cfg(test)]
+#[path = "lifecycle/tests.rs"]
+mod tests;
+
 pub(crate) use store::{
     append_finished, cancellation_requested, finish_cancel_receipts, interrupt_in_tx,
-    interrupted_error, retire_workflow_address, worker_cleanup_confirmed,
+    interrupted_error, retire_workflow_address, timeout_error, timeout_requested,
+    worker_cleanup_confirmed,
 };
 pub(crate) use worker::sweep_tokens;
 
@@ -80,6 +85,21 @@ struct Attempt {
     stop: watch::Sender<Option<StopRequest>>,
     closing: watch::Sender<bool>,
     done: watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WorkflowAttemptFence(Arc<Attempt>);
+
+impl WorkflowAttemptFence {
+    fn matches(&self, access: &WorkflowAccess) -> bool {
+        self.0.access.run_id == access.run_id && self.0.access.token_id == access.token_id
+    }
+
+    fn interrupt_before_commit(&self) {
+        // An uncertain commit must still stop a fenced attempt. The
+        // supervisor reads the durable intent before selecting a verdict.
+        self.0.request_stop(StopRequest::Interrupt);
+    }
 }
 
 impl Attempt {
@@ -401,6 +421,8 @@ impl WorkflowService {
         let target = id.clone();
         let shutdown = self.shutting_down.clone();
         let attempts = self.attempts.lock().await;
+        let attempt = attempts.get(&id).cloned();
+        let fence = attempt.clone().map(WorkflowAttemptFence);
         let receipt = self
             .operations
             .finalize(move |tx| -> store::WriteResult<_> {
@@ -411,6 +433,7 @@ impl WorkflowService {
                     now_ms().map_err(NodeError::from)?,
                     &target,
                     expected_origin.as_deref(),
+                    fence.as_ref(),
                 )
             })
             .await?;
@@ -418,7 +441,6 @@ impl WorkflowService {
         if let Some(receipt) = receipt {
             return Ok(receipt);
         }
-        let attempt = attempts.get(&id).cloned();
         drop(attempts);
         if let Some(attempt) = attempt {
             attempt.request_stop(StopRequest::Cancel);
@@ -441,7 +463,12 @@ impl WorkflowService {
     }
 
     async fn prepare(&self, definition: WorkflowDefinition) -> Result<LaunchSpec> {
-        let runtime = Runtime::detect().await?;
+        let mut shutting_down = self.shutting_down.subscribe();
+        let runtime = tokio::select! {
+            biased;
+            _ = shutting_down.wait_for(|closing| *closing) => return Err(node_shutting_down()),
+            runtime = Runtime::detect() => runtime?,
+        };
         let state_dir = self.config.state_dir.clone();
         let sdk_dir = tokio::task::spawn_blocking(move || bundle::extract(&state_dir))
             .await
@@ -471,18 +498,28 @@ impl WorkflowService {
     }
 
     async fn current(&self, access: &WorkflowAccess) -> Result<Arc<Attempt>> {
-        self.attempts
-            .lock()
+        self.attempt_fence(access)
             .await
-            .get(&access.run_id)
-            .filter(|attempt| attempt.access.token_id == access.token_id)
-            .cloned()
+            .map(|fence| fence.0)
             .ok_or_else(|| {
                 NodeError::new(
                     ErrorCode::Unauthorized,
                     "The workflow attempt is no longer active",
                 )
             })
+    }
+
+    pub(crate) async fn attempt_fence(
+        &self,
+        access: &WorkflowAccess,
+    ) -> Option<WorkflowAttemptFence> {
+        self.attempts
+            .lock()
+            .await
+            .get(&access.run_id)
+            .filter(|attempt| attempt.access.token_id == access.token_id)
+            .cloned()
+            .map(WorkflowAttemptFence)
     }
 
     pub(crate) async fn admission(&self, access: &WorkflowAccess) -> Result<AdmissionGuard> {
@@ -582,6 +619,12 @@ impl WorkflowService {
             }
         };
         attempt.close();
+        let timed_out = matches!(exit, WorkerExit::TimedOut);
+        if timed_out {
+            // A timeout stays terminal even when cleanup needs a later restart.
+            // Record that intent before starting process and filesystem cleanup.
+            self.begin_worker_cleanup(attempt, true).await;
+        }
         let run = attempt.access.run_id.clone();
         let reason = match exit {
             WorkerExit::Stop(StopRequest::Cancel)
@@ -591,7 +634,11 @@ impl WorkflowService {
             // reaped after group cleanup). Reopen is still gated on run state.
             _ => WorkflowAgentCleanup::Interrupted,
         };
-        let revoke = self.revoke_attempt(attempt);
+        let revoke = async {
+            if !timed_out {
+                self.begin_worker_cleanup(attempt, false).await;
+            }
+        };
         let unlink = worker::unlink_token(self.config.state_dir.clone(), attempt.access.clone());
         let (terminated, agents_gone, (), token_removed) = tokio::join!(
             async {
@@ -619,15 +666,22 @@ impl WorkflowService {
             token_removed,
         };
         let access = attempt.access.clone();
+        let requested_stop = attempt.stop.clone();
         let mut attempts = self.attempts.lock().await;
         if let Err(error) = self
             .operations
             .finalize(move |tx| {
+                let requested = (*requested_stop.borrow()).map(WorkerExit::Stop);
+                let exit = if matches!(exit, WorkerExit::TimedOut) {
+                    &exit
+                } else {
+                    requested.as_ref().unwrap_or(&exit)
+                };
                 store::finalize_attempt(
                     tx,
                     now_ms().map_err(NodeError::from)?,
                     &access,
-                    &exit,
+                    exit,
                     &proof,
                 )
             })
@@ -678,17 +732,25 @@ impl WorkflowService {
         launch::release(process)
     }
 
-    async fn revoke_attempt(&self, attempt: &Attempt) {
+    async fn begin_worker_cleanup(&self, attempt: &Attempt, timed_out: bool) {
         let access = attempt.access.clone();
         if let Err(error) = self
             .operations
             .finalize(move |tx| -> store::WriteResult<()> {
-                store::revoke_attempt(tx, &access, now_ms().map_err(NodeError::from)?)?;
+                store::begin_worker_cleanup(
+                    tx,
+                    &access,
+                    now_ms().map_err(NodeError::from)?,
+                    timed_out,
+                )?;
                 Ok(WriteOutcome::new(()))
             })
             .await
         {
-            tracing::warn!(%error, run_id = %attempt.access.run_id, "Could not revoke the workflow credential during cleanup");
+            tracing::warn!(
+                %error, run_id = %attempt.access.run_id, timed_out,
+                "Could not persist the start of workflow cleanup"
+            );
         }
     }
 }
@@ -698,15 +760,16 @@ fn check_admission(
     delegated: Option<&AdmissionGuard>,
 ) -> Result<()> {
     if *shutdown.borrow() {
-        return Err(NodeError::new(
-            ErrorCode::Overloaded,
-            "The Node is shutting down",
-        ));
+        return Err(node_shutting_down());
     }
     if delegated.is_some_and(AdmissionGuard::is_expired) {
         return Err(admission_expired());
     }
     Ok(())
+}
+
+fn node_shutting_down() -> NodeError {
+    NodeError::new(ErrorCode::Overloaded, "The Node is shutting down")
 }
 
 fn decode_receipt(value: Value) -> Result<RunReceipt> {

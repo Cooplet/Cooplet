@@ -22,7 +22,6 @@ use crate::clients::{
     SubmitTurnRequest, TurnFinishStatus,
 };
 
-const MAX_TURN_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct Session {
@@ -250,7 +249,7 @@ struct Turn {
     id: u64,
     first_write: Arc<OnceLock<std::time::Instant>>,
     operation_key: String,
-    text: String,
+    text: crate::clients::BoundedTurnText,
     cancellation: Option<oneshot::Sender<StopOutcome>>,
 }
 
@@ -352,7 +351,7 @@ impl Actor {
                     id,
                     first_write: pending.started.clone(),
                     operation_key: request.operation_key,
-                    text: String::new(),
+                    text: crate::clients::BoundedTurnText::default(),
                     cancellation: None,
                 });
                 wire.pump_write(pending, |frame| {
@@ -486,10 +485,7 @@ impl Actor {
             && content["type"] == "text"
             && let Some(text) = content["text"].as_str()
         {
-            if text.len() > MAX_TURN_TEXT_BYTES - turn.text.len() {
-                return Err(Fault::TextLimit);
-            }
-            turn.text.push_str(text);
+            turn.text.push(text);
         }
         Ok(())
     }
@@ -510,15 +506,16 @@ impl Actor {
             },
             Err(code) => {
                 tracing::warn!(rpc_code = code, "Agy prompt failed after handoff");
-                turn.text.clear();
+                turn.text = crate::clients::BoundedTurnText::default();
                 TurnFinishStatus::Failed
             }
         };
+        let (output_status, text) = turn.text.finish(status);
         self.emit(AdapterEventKind::TurnCompleted {
             native_turn_id: None,
             operation_key: Some(turn.operation_key),
-            status,
-            text: turn.text,
+            status: output_status,
+            text,
             structured: None,
         })
         .await?;

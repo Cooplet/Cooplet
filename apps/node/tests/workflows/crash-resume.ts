@@ -9,16 +9,20 @@ async function gate(path: string) {
 
 defineWorkflow({
   async run(ctx) {
+    const precise = 1.8972629168558235e-25;
     const [first, second] = await Promise.all([
       ctx.step("seed-a", async () => {
         appendFileSync("seed-a.count", "a");
-        return { seed: 21 };
+        return { seed: 21, precise };
       }),
       ctx.step("seed-b", async () => {
         appendFileSync("seed-b.count", "b");
         return null;
       }),
     ]);
+    if (!Object.is(first.precise, precise)) {
+      throw new Error("The checkpoint changed the IEEE-754 value");
+    }
     writeFileSync("before-effect", process.env.COOPLET_RUN_TOKEN_FILE ?? "");
     await gate("allow-effect");
     const result = await ctx.step("agent:turn", async (s) => {

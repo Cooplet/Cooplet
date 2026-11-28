@@ -616,6 +616,16 @@ impl SubmitSlot {
             }
             SubmitOutcome::AwaitingApproval(_) => {
                 state.apply_approval_ack(self.submitted_after_seq, approval_current);
+                if OperationId::parse(&operation_key).is_ok() && !approval_current {
+                    // A missing or failed approval snapshot must not make the
+                    // queue spin against the same native denial. An observed
+                    // Idle after submit can prove prompt admission reopened.
+                    let early_idle = early_events
+                        .iter()
+                        .any(|event| matches!(event, SlotEvent::Idle));
+                    state.waiting_for_idle =
+                        !(early_idle && state.current == ParticipantState::Idle);
+                }
                 FinishPlan {
                     deferred: if state.current != ParticipantState::Unknown {
                         early_completions

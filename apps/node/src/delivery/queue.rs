@@ -64,7 +64,7 @@ impl DeliveryService {
         });
     }
 
-    async fn drain(&self, id: &ParticipantId) {
+    async fn drain(self: &Arc<Self>, id: &ParticipantId) {
         let initial_delay = Duration::from_millis(20);
         let mut delay = initial_delay;
         let mut closing = self.closing.subscribe();
@@ -86,7 +86,7 @@ impl DeliveryService {
         }
     }
 
-    async fn drain_one(&self, id: &ParticipantId) -> Result<bool> {
+    async fn drain_one(self: &Arc<Self>, id: &ParticipantId) -> Result<bool> {
         let Some(session) = self.agents.live_session(id) else {
             return Ok(false);
         };

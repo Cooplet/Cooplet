@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    auth::AuthenticatedCaller,
+    auth::{AuthenticatedCaller, decode_scope},
     error::HubError,
     storage::sql::{parse_col, parse_opt_col},
 };
@@ -260,15 +260,17 @@ pub(super) fn require_workflow_owner(ctx: &Mutation<'_>, key: &str) -> Result<()
             "A permanent owner must be a Hub principal.",
         ));
     }
-    let can_own: bool = ctx.tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM principals WHERE principal_id=?1 AND disabled_at_ms IS NULL
-             AND EXISTS(SELECT 1 FROM json_each(scopes_json) WHERE value='collaborate')
-        )",
-        [key],
-        |row| row.get(0),
-    )?;
-    if !can_own {
+    let scopes: String = ctx
+        .tx
+        .query_row(
+            "SELECT scopes_json FROM principals
+         WHERE principal_id=?1 AND disabled_at_ms IS NULL",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(store::not_found)?;
+    if !decode_scope(&scopes)?.contains(&ServiceScope::Collaborate) {
         return Err(store::not_found());
     }
     Ok(())

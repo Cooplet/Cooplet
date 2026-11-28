@@ -74,10 +74,7 @@ impl WorkerExit {
             Self::TimedOut => (
                 WorkflowRunState::Failed,
                 None,
-                Some(
-                    json!({ "code": "timeout", "detail": "The workflow runtime limit expired" })
-                        .to_string(),
-                ),
+                Some(super::store::timeout_error()),
             ),
             Self::LaunchFailed => (
                 WorkflowRunState::Failed,

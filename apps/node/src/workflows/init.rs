@@ -17,6 +17,11 @@ const PACKAGE: &str = "{\n  \"type\": \"module\"\n}\n";
 const TS_CONFIG: &str = "tsconfig.json";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
+enum TsconfigTemplate {
+    NodeEsm,
+    Bundler,
+}
+
 pub struct InitResult {
     pub tsconfig: PathBuf,
     pub package: PathBuf,
@@ -38,7 +43,7 @@ pub fn initialize(workspace_dir: &Path, state_dir: &Path) -> Result<InitResult> 
             "The workflow SDK path must be UTF-8",
         )
     })?;
-    let wanted = generated_tsconfig(declarations)?;
+    let wanted = generated_tsconfig(declarations, TsconfigTemplate::NodeEsm)?;
     let current_config = read_optional(&tsconfig)?;
     let write_config = check_tsconfig(current_config.as_deref(), declarations, &wanted)?;
     if current_package.is_none() {
@@ -124,7 +129,8 @@ fn check_tsconfig(current: Option<&str>, declarations: &str, expected: &str) -> 
         .filter(|paths| paths.len() == 1)
         .and_then(|paths| paths.first())
         .and_then(Value::as_str)
-        && generated_tsconfig(old)? == current
+        && (generated_tsconfig(old, TsconfigTemplate::NodeEsm)? == current
+            || generated_tsconfig(old, TsconfigTemplate::Bundler)? == current)
     {
         return Ok(true);
     }
@@ -137,7 +143,7 @@ fn check_tsconfig(current: Option<&str>, declarations: &str, expected: &str) -> 
     let current_paths = old_paths.map_or_else(|| "<missing or invalid>".into(), Value::to_string);
     let wanted_paths = json!([declarations]);
     Err(config_error(format!(
-        ".cooplet/tsconfig.json has custom settings. Set compilerOptions.paths[\"@cooplet/workflow\"] from {current_paths} to {wanted_paths} and keep strict, erasableSyntaxOnly, noEmit, allowImportingTsExtensions, ESM, and the workflow include pattern enabled"
+        ".cooplet/tsconfig.json has custom settings. Set compilerOptions.paths[\"@cooplet/workflow\"] from {current_paths} to {wanted_paths}. Use NodeNext for module and moduleResolution, enable verbatimModuleSyntax, strict, erasableSyntaxOnly, noEmit and allowImportingTsExtensions, and include workflows/**/*.ts"
     )))
 }
 
@@ -148,19 +154,15 @@ fn compatible_config(value: &Value, declarations: &str) -> bool {
         "erasableSyntaxOnly",
         "noEmit",
         "allowImportingTsExtensions",
+        "verbatimModuleSyntax",
     ]
     .iter()
     .all(|key| options.get(*key).and_then(Value::as_bool) == Some(true))
-        && matches!(
-            (
-                options["module"].as_str(),
-                options["moduleResolution"].as_str()
-            ),
-            (
-                Some("ESNext" | "esnext" | "Preserve" | "preserve"),
-                Some("Bundler" | "bundler")
-            ) | (Some("NodeNext" | "nodenext"), Some("NodeNext" | "nodenext"))
-        )
+        && ["module", "moduleResolution"].iter().all(|key| {
+            options[*key]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case("NodeNext"))
+        })
         && options["paths"]["@cooplet/workflow"] == json!([declarations])
         && value["include"].as_array().is_some_and(|paths| {
             paths
@@ -169,13 +171,17 @@ fn compatible_config(value: &Value, declarations: &str) -> bool {
         })
 }
 
-fn generated_tsconfig(declarations: &str) -> Result<String> {
-    let config = json!({
+fn generated_tsconfig(declarations: &str, template: TsconfigTemplate) -> Result<String> {
+    let (module, resolution) = match template {
+        TsconfigTemplate::NodeEsm => ("NodeNext", "NodeNext"),
+        TsconfigTemplate::Bundler => ("ESNext", "Bundler"),
+    };
+    let mut config = json!({
         "compilerOptions": {
             "target": "ES2023",
             "lib": ["ES2023", "DOM"],
-            "module": "ESNext",
-            "moduleResolution": "Bundler",
+            "module": module,
+            "moduleResolution": resolution,
             "strict": true,
             "erasableSyntaxOnly": true,
             "noEmit": true,
@@ -185,6 +191,9 @@ fn generated_tsconfig(declarations: &str) -> Result<String> {
         },
         "include": ["workflows/**/*.ts"]
     });
+    if matches!(template, TsconfigTemplate::NodeEsm) {
+        config["compilerOptions"]["verbatimModuleSyntax"] = json!(true);
+    }
     let body = format!(
         "{}\n",
         serde_json::to_string_pretty(&config).map_err(NodeError::internal)?

@@ -20,7 +20,8 @@ use crate::workflows::{
     ask::retire_pending,
     lifecycle::{
         append_finished, cancellation_requested, finish_cancel_receipts, interrupted_error,
-        retire_workflow_address, sweep_tokens, worker_cleanup_confirmed,
+        retire_workflow_address, sweep_tokens, timeout_error, timeout_requested,
+        worker_cleanup_confirmed,
     },
 };
 
@@ -313,7 +314,10 @@ fn complete_rebooted_participants(
                      CASE WHEN EXISTS (
                          SELECT 1 FROM workflow_runs r WHERE r.run_id = ephemeral_for_run_id
                            AND r.state IN ('running', 'interrupted')
-                           AND json_extract(r.error_json, '$.detail') IS NOT 'cancellation_requested'
+                           AND (r.state = 'running'
+                                OR json_extract(r.error_json, '$.code') IS NOT 'cleanup_unverified'
+                                OR (json_extract(r.error_json, '$.detail') IS NOT 'cancellation_requested'
+                                    AND json_extract(r.error_json, '$.detail') IS NOT 'runtime_timeout'))
                      ) THEN 'workflow_interrupted' ELSE 'host_rebooted' END
                  ),
                  runtime_pid = NULL, runtime_pgid = NULL, runtime_start_token = NULL
@@ -526,8 +530,15 @@ fn finalize_cleanup(
     for proof in proofs {
         let run_id = RunId::parse(&proof.run.id).map_err(super::bad_data)?;
         let cancelling = cancellation_requested(proof.run.error.as_deref());
+        let timed_out = timeout_requested(proof.run.error.as_deref());
         for (participant, reason) in proof.stopped_participants {
-            if stop_managed(tx, now, &proof.run.id, &participant, !cancelling)? {
+            if stop_managed(
+                tx,
+                now,
+                &proof.run.id,
+                &participant,
+                !cancelling && !timed_out,
+            )? {
                 revoke_participant_credentials(tx, now, &participant.id)?;
                 events.push(participant_event(
                     tx,
@@ -540,21 +551,27 @@ fn finalize_cleanup(
             }
         }
         events.extend(recover_run_once(tx, now, &run_id)?);
-        let terminal = if cancelling {
-            WorkflowRunState::Cancelled
+        let (state, error) = if cancelling {
+            (WorkflowRunState::Cancelled, None)
+        } else if timed_out {
+            (WorkflowRunState::Failed, Some(timeout_error()))
         } else {
-            WorkflowRunState::Interrupted
+            (
+                WorkflowRunState::Interrupted,
+                interrupted_error(proof.run.error.as_deref()),
+            )
         };
-        let error = interrupted_error(proof.run.error.as_deref());
         if token_cleanup_confirmed
             && proof.runner_gone
-            && finish_run_cleanup(tx, now, &proof.run, terminal, error.as_deref())?
+            && finish_run_cleanup(tx, now, &proof.run, state, error.as_deref())?
         {
             if let Some(notice) = retire_workflow_address(tx, now, &run_id)? {
                 events.push(notice);
             }
             if cancelling {
                 finish_cancel_receipts(tx, now, &run_id)?;
+            }
+            if cancelling || timed_out {
                 retire_pending(tx, &run_id, now)?;
                 events.extend(finish_queued_for_run(tx, now, &run_id)?);
             }
@@ -563,7 +580,7 @@ fn finalize_cleanup(
                 now,
                 &run_id,
                 &proof.run.name,
-                terminal,
+                state,
                 None,
                 error.as_deref(),
             )?);

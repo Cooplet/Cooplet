@@ -395,7 +395,7 @@ fn expand_scopes(highest: Option<ServiceScope>) -> BTreeSet<ServiceScope> {
     .collect()
 }
 
-fn decode_scope(json: &str) -> Result<BTreeSet<ServiceScope>, HubError> {
+pub(crate) fn decode_scope(json: &str) -> Result<BTreeSet<ServiceScope>, HubError> {
     let scopes: Vec<ServiceScope> = serde_json::from_str(json)?;
     Ok(expand_scopes(scopes.into_iter().max()))
 }

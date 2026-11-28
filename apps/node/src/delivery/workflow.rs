@@ -17,8 +17,9 @@ use crate::{
     operations::{Operation, ReceiptLookup},
     workflows::{
         agents::{
-            AgentTurnInput, QueuedWorkflowTurn, RUN, RUN_ONCE, TurnWork, check_schema,
-            find_workflow_queue, finish_queued_problem, settle_problem, unavailable, verify_owned,
+            AgentTurnInput, QueuedWorkflowTurn, RUN, RUN_ONCE, TurnDispatch, TurnWork,
+            check_schema, find_workflow_queue, finish_queued_problem, settle_problem, unavailable,
+            verify_owned,
         },
         lifecycle::WorkflowService,
     },
@@ -372,7 +373,7 @@ impl DeliveryService {
     }
 
     pub(super) async fn dispatch_workflow_queue(
-        &self,
+        self: &Arc<Self>,
         participant: &ParticipantId,
         live: Arc<crate::clients::LiveSession>,
         item: QueueItem,
@@ -440,6 +441,8 @@ impl DeliveryService {
         let participant = participant.clone();
         let generation = slot.generation();
         let op = envelope.operation();
+        let queue_id = item.queue_id;
+        let deadline = item.deadline;
         let claim = self.operations.finalize({
             let op = op.clone();
             let access = access.clone();
@@ -485,27 +488,92 @@ impl DeliveryService {
         self.stop_workflow_queue_deadline(&op.id);
         // The writer committed the dispatch fence. This task is the only
         // owner of native admission, regardless of HTTP cancellation.
-        let db = self.db.clone();
-        let ops = self.operations.clone();
+        let service = self.clone();
         tokio::spawn(async move {
             let work = TurnWork {
                 access: access.clone(),
                 operation: op.clone(),
-                participant,
+                participant: participant.clone(),
                 input: envelope.input,
                 output_schema: envelope.output_schema,
                 admission,
+                queued: true,
             };
-            if let Err(error) = work.execute(&workflows, &db, &ops, live, slot).await {
-                tracing::warn!(%error, operation_id = %op.id, "Could not confirm dispatched workflow turn");
-                let unknown = NodeError::new(
-                    ErrorCode::DeliveryUnknown,
-                    "The workflow turn outcome is unknown",
-                );
-                let _ = settle_problem(&ops, &workflows, &access, op, unknown).await;
+            match work
+                .execute(&workflows, &service.db, &service.operations, live, slot)
+                .await
+            {
+                Ok(TurnDispatch::Settled) => {}
+                Ok(TurnDispatch::RetryWhenIdle) => {
+                    if let Err(error) = service
+                        .requeue_workflow_turn(&access, &op, queue_id, deadline)
+                        .await
+                    {
+                        tracing::warn!(%error, operation_id = %op.id, "Could not restore the declined workflow turn");
+                        workflows.interrupt(&access).await;
+                    } else {
+                        service.wake(participant);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, operation_id = %op.id, "Could not confirm dispatched workflow turn");
+                    let unknown = NodeError::new(
+                        ErrorCode::DeliveryUnknown,
+                        "The workflow turn outcome is unknown",
+                    );
+                    if let Err(error) =
+                        settle_problem(&service.operations, &workflows, &access, op, unknown).await
+                    {
+                        tracing::warn!(%error, "Could not persist the interrupted workflow turn");
+                        workflows.interrupt(&access).await;
+                    }
+                }
             }
         });
         Ok(false)
+    }
+
+    async fn requeue_workflow_turn(
+        self: &Arc<Self>,
+        access: &WorkflowAccess,
+        operation: &Operation,
+        queue_id: i64,
+        deadline: i64,
+    ) -> Result<()> {
+        let access = access.clone();
+        let op = operation.clone();
+        let queued = self.operations.finalize(move |tx| {
+            // A terminal event correlated before the negative ACK wins. A
+            // replay cannot claim another slot while this intake row is fenced.
+            let row: Option<String> = tx.query_row(
+                "SELECT r.state FROM intake_queue q JOIN messages m ON m.message_id = q.message_id
+                 JOIN operations o ON o.operation_id = m.operation_id JOIN workflow_runs r ON r.run_id = o.actor_id
+                 WHERE q.queue_id = ?1 AND q.state = 'dispatched' AND o.operation_id = ?2
+                   AND o.state = 'in_progress' AND o.result_json IS NULL AND o.error_json IS NULL",
+                params![queue_id, op.id.as_str()],
+                |row| row.get(0),
+            ).optional()?;
+            let Some(state) = row else { return Ok(WriteOutcome::new(false)); };
+            let now = crate::now_ms().map_err(NodeError::from)?;
+            if now >= deadline || !matches!(state.as_str(), "running" | "interrupted") {
+                let (terminal, problem) = if now >= deadline {
+                    ("expired", unavailable("turn_expired", "The queued turn expired before admission"))
+                } else {
+                    ("cancelled", unavailable("workflow_finished", "The workflow finished before the turn was admitted"))
+                };
+                let notice = finish_queued_problem(tx, &op.id, queue_id, &access.run_id, now, terminal, &problem)?;
+                return Ok(WriteOutcome::with_events(false, vec![notice]));
+            }
+            tx.execute(
+                "UPDATE intake_queue SET state = 'queued', dispatched_at_ms = NULL WHERE queue_id = ?1",
+                [queue_id],
+            )?;
+            Ok(WriteOutcome::new(true))
+        }).await?;
+        if queued {
+            self.arm_workflow_queue_deadline(operation.id.clone(), deadline);
+        }
+        Ok(())
     }
 
     async fn fail_workflow_dispatch(

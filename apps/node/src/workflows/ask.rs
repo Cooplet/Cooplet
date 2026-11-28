@@ -25,7 +25,10 @@ use crate::{
     operations::{Operation, ReceiptLookup, serialize_problem},
 };
 
-use super::{lifecycle::interrupt_in_tx, pending_operation, publish_operation_finished};
+use super::{
+    lifecycle::{WorkflowAttemptFence, interrupt_in_tx},
+    pending_operation, publish_operation_finished,
+};
 
 mod watch;
 
@@ -73,11 +76,11 @@ impl Drop for WatchLease {
     responses(
         (status = 200, description = "Authoritative answer.", body = AnswerPayload),
         (status = 202, description = "Question pending.", body = super::PendingOperation),
-        (status = 400, description = "Invalid question.", body = cooplet_protocol::ProblemDetails),
-        (status = 401, description = "Invalid workflow credential.", body = cooplet_protocol::ProblemDetails),
-        (status = 403, description = "The run cannot ask this question.", body = cooplet_protocol::ProblemDetails),
-        (status = 409, description = "Conflicting key or expired question.", body = cooplet_protocol::ProblemDetails),
-        (status = 503, description = "Service unavailable or delivery unknown.", body = cooplet_protocol::ProblemDetails),
+        (status = 400, description = "Invalid question.", body = cooplet_protocol::ProblemDetails, content_type = "application/problem+json"),
+        (status = 401, description = "Invalid workflow credential.", body = cooplet_protocol::ProblemDetails, content_type = "application/problem+json"),
+        (status = 403, description = "The run cannot ask this question.", body = cooplet_protocol::ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "Conflicting key or expired question.", body = cooplet_protocol::ProblemDetails, content_type = "application/problem+json"),
+        (status = 503, description = "Service unavailable or delivery unknown.", body = cooplet_protocol::ProblemDetails, content_type = "application/problem+json"),
     ),
     security(("bearer" = [])),
 )]
@@ -127,13 +130,21 @@ async fn begin(
     question: QuestionPayload,
 ) -> Result<Response> {
     let closing = state.workflows.attempt_closing(&access).await?;
+    let fence = state.workflows.attempt_fence(&access).await;
     let reserve = || {
         let access = access.clone();
+        let fence = fence.clone();
         let operation = operation.clone();
         let question = question.clone();
-        state
-            .operations
-            .finalize(move |tx| begin_in_tx(tx, &access, operation.clone(), question.clone()))
+        state.operations.finalize(move |tx| {
+            begin_in_tx(
+                tx,
+                &access,
+                fence.as_ref(),
+                operation.clone(),
+                question.clone(),
+            )
+        })
     };
     let result = match reserve().await {
         Err(error) if error.code() == ErrorCode::DeliveryUnknown => {
@@ -175,6 +186,7 @@ async fn begin(
 fn begin_in_tx(
     tx: &Transaction<'_>,
     access: &WorkflowAccess,
+    fence: Option<&WorkflowAttemptFence>,
     operation: Operation,
     question: QuestionPayload,
 ) -> std::result::Result<WriteOutcome<Begin>, WriteError<NodeError>> {
@@ -185,7 +197,7 @@ fn begin_in_tx(
         ReceiptLookup::Failed(error) => Err(error.into()),
         ReceiptLookup::Unknown { id, problem, .. } => {
             let error = problem.unwrap_or_else(|| unknown_outcome(&id));
-            interrupt_in_tx(tx, access, now)?;
+            interrupt_in_tx(tx, access, now, fence)?;
             Ok(WriteOutcome::new(Begin::Unknown(error)))
         }
         ReceiptLookup::Pending { id, .. } => {
@@ -338,6 +350,11 @@ async fn finish(
     decision: Decision,
 ) -> Result<()> {
     let unknown = matches!(decision, Decision::Unknown);
+    let fence = if unknown {
+        state.workflows.attempt_fence(access).await
+    } else {
+        None
+    };
     let write_access = access.clone();
     let write_operation = operation.clone();
     let committed = state
@@ -362,7 +379,7 @@ async fn finish(
                         now,
                         Some(&unknown_outcome(write_operation.id.as_str())),
                     )?;
-                    interrupt_in_tx(tx, &write_access, now)?;
+                    interrupt_in_tx(tx, &write_access, now, fence.as_ref())?;
                 }
             }
             let event =

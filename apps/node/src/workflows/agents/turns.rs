@@ -214,9 +214,15 @@ pub(super) async fn execute_direct(
         input: turn,
         output_schema: input.output_schema,
         admission,
+        queued: false,
     }
     .execute(&state.workflows, &state.db, &state.operations, live, slot)
     .await
+    .map(|_| ())
+    .map_err(|error| {
+        tracing::warn!(%error, operation_id = %operation.id, "Could not confirm workflow turn receipt");
+        super::journal::unknown_turn("turn_receipt_unconfirmed")
+    })
 }
 
 async fn reserve_direct_slot(
@@ -293,8 +299,6 @@ pub(super) async fn interrupt_unknown_open(
     match receipt {
         ReceiptLookup::Unknown { .. } => {
             interrupt_cleanup(state, access).await?;
-            // An opening task can already have closed the attempt transactionally.
-            state.workflows.interrupt(access).await;
         }
         ReceiptLookup::Pending { id, .. } if id == operation.id.as_str() => {
             settle_problem(
@@ -313,25 +317,24 @@ pub(super) async fn interrupt_unknown_open(
 
 pub(super) async fn interrupt_cleanup(state: &NodeState, access: &WorkflowAccess) -> Result<()> {
     let attempt = access.clone();
+    let fence = state.workflows.attempt_fence(access).await;
     let interrupted = state
         .operations
         .finalize(move |tx| {
             let now = now_ms().map_err(NodeError::from)?;
             match attempt.require_active(tx, now) {
-                Ok(()) => interrupt_in_tx(tx, &attempt, now)
-                    .map(|()| WriteOutcome::new(true))
+                Ok(()) => interrupt_in_tx(tx, &attempt, now, fence.as_ref())
+                    .map(|()| WriteOutcome::new(()))
                     .map_err(Into::into),
-                Err(error) if error.code() == ErrorCode::Unauthorized => {
-                    Ok(WriteOutcome::new(false))
-                }
+                Err(error) if error.code() == ErrorCode::Unauthorized => Ok(WriteOutcome::new(())),
                 Err(error) => Err(error.into()),
             }
         })
-        .await?;
-    if interrupted {
-        state.workflows.interrupt(access).await;
-    }
-    Ok(())
+        .await;
+    // Request cleanup even when the write failed before closing the fence, or
+    // when another writer already revoked this exact attempt.
+    state.workflows.interrupt(access).await;
+    interrupted
 }
 
 pub(crate) fn finish_queued_for_run(
@@ -380,7 +383,7 @@ pub(crate) fn finish_queued_problem(
         params![operation.as_str(), json, now],
     )?;
     tx.execute(
-        "UPDATE intake_queue SET state = ?2, resolved_at_ms = ?3, payload_envelope = '' WHERE queue_id = ?1 AND state = 'queued'",
+        "UPDATE intake_queue SET state = ?2, resolved_at_ms = ?3, payload_envelope = '' WHERE queue_id = ?1 AND state IN ('queued', 'dispatched')",
         params![queue_id, queue_state, now],
     )?;
     tx.execute(

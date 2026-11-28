@@ -2,7 +2,9 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
 
-use crate::clients::{AdapterEventKind, ParticipantRuntimeState, SubmitOutcome, TurnFinishStatus};
+use crate::clients::{
+    AdapterEventKind, BoundedTurnText, ParticipantRuntimeState, SubmitOutcome, TurnFinishStatus,
+};
 
 use super::rpc::{Reply, State};
 
@@ -414,16 +416,18 @@ fn final_assistant(message: &Value) -> TurnResult {
         Some("aborted") => TurnFinishStatus::Cancelled,
         _ => TurnFinishStatus::Failed,
     };
-    let text = if status == TurnFinishStatus::Completed {
-        message["content"]
+    let mut text = BoundedTurnText::default();
+    if status == TurnFinishStatus::Completed {
+        for text_block in message["content"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|block| block["type"] == "text")
             .filter_map(|block| block["text"].as_str())
-            .collect()
-    } else {
-        String::new()
-    };
+        {
+            text.push(text_block);
+        }
+    }
+    let (status, text) = text.finish(status);
     TurnResult { status, text }
 }

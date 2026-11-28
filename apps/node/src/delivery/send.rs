@@ -35,6 +35,8 @@ use crate::{
     storage::{reconcile_pending_message, retry_recovery_write},
 };
 
+use crate::workflows::lifecycle::WorkflowAttemptFence;
+
 const DIRECT_ADMISSION: Duration = Duration::from_secs(5);
 
 pub(crate) struct InboundHubMessage {
@@ -120,6 +122,7 @@ impl DeliveryService {
         key: &str,
         mut input: SendMessageRequest,
         admission: &AdmissionGuard,
+        fence: Option<WorkflowAttemptFence>,
     ) -> Result<SendMessageResponse> {
         self.ensure_accepting()?;
         input.normalize()?;
@@ -146,7 +149,7 @@ impl DeliveryService {
                 name: "workflow".into(),
                 source_node_id: None,
             },
-            workflow: Some(access),
+            workflow: Some(WorkflowSend { access, fence }),
             hub: None,
             input,
         };
@@ -739,7 +742,7 @@ impl DeliveryService {
         detail: Option<&'static str>,
         answer: bool,
         now: i64,
-        workflow: Option<&WorkflowAccess>,
+        workflow: Option<&WorkflowSend>,
     ) -> Result<FinishedDirect> {
         let participant = participant.clone();
         let operation = operation.clone();
@@ -785,10 +788,13 @@ impl DeliveryService {
                             .with_extension("message_id", json!(&id));
                         if receipt.delivery_state == DeliveryState::Unknown {
                             operation.unknown(tx, now, Some(&failure))?;
-                            if let Some(access) = &workflow {
-                                match access.require_active(tx, now) {
+                            if let Some(workflow) = &workflow {
+                                match workflow.access.require_active(tx, now) {
                                     Ok(()) => crate::workflows::lifecycle::interrupt_in_tx(
-                                        tx, access, now,
+                                        tx,
+                                        &workflow.access,
+                                        now,
+                                        workflow.fence.as_ref(),
                                     )?,
                                     Err(error) if error.code() == ErrorCode::Unauthorized => (),
                                     Err(error) => return Err(error.into()),
@@ -797,7 +803,7 @@ impl DeliveryService {
                         } else {
                             operation.fail(tx, now, &failure)?;
                         }
-                        if let Some(access) = &workflow {
+                        if let Some(WorkflowSend { access, .. }) = &workflow {
                             events.push(crate::workflows::publish_operation_finished(
                                 tx,
                                 &access.run_id,
@@ -815,7 +821,7 @@ impl DeliveryService {
                     }
                 }
                 operation.succeed(tx, now, &receipt)?;
-                if let Some(access) = &workflow {
+                if let Some(WorkflowSend { access, .. }) = &workflow {
                     events.push(crate::workflows::publish_operation_finished(
                         tx,
                         &access.run_id,
@@ -852,7 +858,7 @@ struct DirectWork {
     attachments: Vec<AttachmentRef>,
     answer: bool,
     prepared_at: i64,
-    workflow: Option<WorkflowAccess>,
+    workflow: Option<WorkflowSend>,
 }
 
 struct Attempt {
@@ -863,7 +869,13 @@ struct Attempt {
     can_read_all: bool,
     input: SendMessageRequest,
     hub: Option<InboundProjection>,
-    workflow: Option<WorkflowAccess>,
+    workflow: Option<WorkflowSend>,
+}
+
+#[derive(Clone)]
+struct WorkflowSend {
+    access: WorkflowAccess,
+    fence: Option<WorkflowAttemptFence>,
 }
 
 struct InboundProjection {
@@ -890,7 +902,7 @@ impl Attempt {
         live: AttemptAdmission,
         admission: Option<&AdmissionGuard>,
     ) -> std::result::Result<WriteOutcome<Prepared>, WriteError<NodeError>> {
-        if let Some(access) = &self.workflow {
+        if let Some(WorkflowSend { access, .. }) = &self.workflow {
             access.require_active(tx, clock().map_err(NodeError::from)?)?;
         }
         if let Some(previous) = replay_in_writer(tx, &self.operation, clock.as_ref(), false)? {
@@ -918,7 +930,9 @@ impl Attempt {
         let attachment_owner = self
             .workflow
             .as_ref()
-            .map_or(self.sender_id.as_str(), |access| access.run_id.as_str());
+            .map_or(self.sender_id.as_str(), |workflow| {
+                workflow.access.run_id.as_str()
+            });
         let local_attachments = self
             .hub
             .is_none()

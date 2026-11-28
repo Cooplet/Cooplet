@@ -186,7 +186,7 @@ async fn workflow_thread_keeps_permanent_owner_and_only_replays_its_own_receipts
     let principal = fixture
         .service_with_nodes(
             "board-owner",
-            r#"["read","collaborate"]"#,
+            r#"["manage"]"#,
             Some(std::slice::from_ref(&node_id)),
         )
         .await?;

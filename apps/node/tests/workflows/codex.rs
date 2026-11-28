@@ -1,11 +1,15 @@
 use std::{ffi::OsStr, os::unix::fs::symlink};
 
 use cooplet_client::{BearerToken, ClientConfig, Destination};
-use cooplet_protocol::RunId;
+use cooplet_node::storage::{MIGRATIONS, NodeGcHooks};
+use cooplet_protocol::{ErrorCode, RunId};
+use cooplet_storage::{BlobStoreConfig, StorageConfig, StorageEngine};
 use rusqlite::{Connection, OpenFlags};
 
 use super::*;
 
+#[path = "agent_outcomes.rs"]
+mod agent_outcomes;
 #[path = "feature_delivery.rs"]
 mod feature_delivery;
 pub(super) use feature_delivery::feature_turn;
@@ -54,8 +58,11 @@ async fn start_runtime(
     mode: &str,
 ) -> Test<(Daemon, CoopletClient)> {
     let bin = fixture.root.join("runtime");
-    fs::create_dir(&bin)?;
-    symlink(runtime, bin.join("node"))?;
+    fs::create_dir_all(&bin)?;
+    let link = bin.join("node");
+    if !link.try_exists()? {
+        symlink(runtime, link)?;
+    }
     let mut dirs = vec![bin];
     dirs.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
     let mut command = fixture.command(mode)?;
@@ -116,11 +123,20 @@ async fn marker(fixture: &Fixture, name: &str) -> Test<String> {
 }
 
 async fn status_until(client: &CoopletClient, id: &RunId, expected: &str) -> Test<Value> {
+    status_until_cleanup(client, id, expected, false).await
+}
+
+async fn status_until_cleanup(
+    client: &CoopletClient,
+    id: &RunId,
+    expected: &str,
+    cleanup_unverified: bool,
+) -> Test<Value> {
     let path = format!("/v1/workflows/runs/{id}");
     timeout(WAIT, async {
         loop {
             let status: Value = client.get_json(&path, &[]).await?;
-            if status["state"] == expected && status["cleanup_unverified"] == false {
+            if status["state"] == expected && status["cleanup_unverified"] == cleanup_unverified {
                 return Ok(status);
             }
             if let Some(state) = status["state"].as_str()
@@ -132,6 +148,52 @@ async fn status_until(client: &CoopletClient, id: &RunId, expected: &str) -> Tes
         }
     })
     .await?
+}
+
+async fn age_workflow(fixture: &Fixture, run_id: &RunId, days: i64) -> Test<(u64, u64, u64)> {
+    let hooks = std::sync::Arc::new(NodeGcHooks::default());
+    hooks.mark_ready();
+    let engine = StorageEngine::open_existing_managed_checked(
+        StorageConfig::new(fixture.state.join("node.sqlite3")),
+        MIGRATIONS,
+        hooks,
+        Some(BlobStoreConfig::new(fixture.state.join("blobs"))),
+        |_| Ok(()),
+    )
+    .await?;
+    engine
+        .gc_once(cooplet_node::now_ms()? + days * 86_400_000)
+        .await?;
+    let run_id = run_id.clone();
+    let counts = engine
+        .reads()
+        .read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT count(*) FROM workflow_runs WHERE run_id = ?1),
+                        (SELECT count(*) FROM workflow_steps WHERE run_id = ?1),
+                        (SELECT count(*) FROM operations WHERE actor_id = ?1)",
+                [run_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .await?;
+    engine.shutdown().await?;
+    Ok(counts)
+}
+
+async fn stop_daemon(daemon: &mut Daemon) -> Test {
+    signal(&daemon.0.id().to_string(), "TERM")?;
+    let exit = timeout(Duration::from_secs(6), async {
+        loop {
+            if let Some(exit) = daemon.0.try_wait()? {
+                return Ok::<_, io::Error>(exit);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert!(exit.success(), "Node shutdown exited with {exit}");
+    Ok(())
 }
 
 fn database(fixture: &Fixture) -> Test<Connection> {
@@ -202,7 +264,7 @@ async fn workflow_resume_replays_checkpoints_and_the_turn_receipt() -> Test {
         return Ok(());
     };
     let fixture = Fixture::new()?;
-    let (_daemon, client) = start_fixture(
+    let (mut daemon, client) = start_fixture(
         &fixture,
         &runtime,
         "workflow",
@@ -266,22 +328,60 @@ async fn workflow_resume_replays_checkpoints_and_the_turn_receipt() -> Test {
         Some(300 * 1024)
     );
     assert_eq!(child_counts(&fixture, &id)?, (1, 1));
-    let (op_state, result, checkpoints): (String, String, i64) = database(&fixture)?.query_row(
-        "SELECT state, result_json,
+    let (op_id, op_state, result, checkpoints): (String, String, String, i64) = database(&fixture)?
+        .query_row(
+            "SELECT operation_id, state, result_json,
                 (SELECT count(*) FROM workflow_steps WHERE run_id = ?1 AND step_key = 'agent:turn')
          FROM operations WHERE actor_id = ?1",
-        [id.as_str()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+            [id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
     assert_eq!(op_state, "succeeded");
     assert!(
         serde_json::from_str::<Value>(&result)? == after["outcome"],
         "Durable result changed"
     );
     assert_eq!(checkpoints, 0);
+    let second_client = scoped_client(&fixture, after_token)?;
+    // Make unlink fail independently of the test runner's operating-system user.
+    fs::remove_file(after_token)?;
+    fs::create_dir(after_token)?;
     signal(&format!("-{}", worker_group(&fixture, &id)?), "KILL")?;
+    status_until_cleanup(&client, &id, "interrupted", true).await?;
+    assert_eq!(start_run(&fixture).await?, id);
+    let blocked = client
+        .post_json::<_, Value>(
+            &format!("{status_path}/resume"),
+            &json!({}),
+            Some("fixture-blocked-resume"),
+        )
+        .await;
+    assert!(matches!(
+        blocked,
+        Err(ClientError::Problem(problem)) if problem.code == ErrorCode::DeliveryUnknown
+            && problem.extensions.get("reason") == Some(&json!("cleanup_unverified"))
+    ));
+    stop_daemon(&mut daemon).await?;
+    assert_eq!(age_workflow(&fixture, &id, 40).await?, (1, 2, 1));
+    fs::remove_dir(after_token)?;
+
+    let (mut daemon, client) = start_runtime(&fixture, &runtime, "workflow").await?;
     status_until(&client, &id, "interrupted").await?;
-    assert!(!Path::new(after_token).exists());
+    assert_eq!(start_run(&fixture).await?, id);
+    assert!(
+        second_client
+            .get_json::<Value>(&status_path, &[])
+            .await
+            .is_err()
+    );
+    let saved: Value = client
+        .get_json(&format!("{status_path}/operations/{op_id}"), &[])
+        .await?;
+    assert_eq!(saved["state"], "succeeded");
+    assert!(
+        saved["result"] == after["outcome"],
+        "GC discarded the durable result"
+    );
 
     fs::write(workspace.join("allow-checkpoint"), b"")?;
     let resumed = workflow_cli(
@@ -292,7 +392,10 @@ async fn workflow_resume_replays_checkpoints_and_the_turn_receipt() -> Test {
     .await?;
     assert_eq!(resumed["run_id"], id.as_str());
     let status = status_until(&client, &id, "completed").await?;
-    assert_eq!(status["result"]["first"], json!({"seed":21}));
+    assert_eq!(
+        status["result"]["first"],
+        json!({"seed":21, "precise":1.8972629168558235e-25})
+    );
     assert_eq!(status["result"]["second"], Value::Null);
     assert!(
         status["result"]["result"] == after["outcome"],
@@ -316,6 +419,8 @@ async fn workflow_resume_replays_checkpoints_and_the_turn_receipt() -> Test {
         1
     );
     assert_eq!(child_counts(&fixture, &id)?, (1, 1));
+    stop_daemon(&mut daemon).await?;
+    assert_eq!(age_workflow(&fixture, &id, 31).await?, (0, 0, 0));
     Ok(())
 }
 
@@ -326,7 +431,7 @@ async fn workflow_cancel_and_daemon_stop_reap_workers_and_agents() -> Test {
     let Some(runtime) = required_runtime().await? else {
         return Ok(());
     };
-    for stop_daemon in [false, true] {
+    for with_sigterm in [false, true] {
         let fixture = Fixture::new()?;
         let (mut daemon, client) = start_fixture(
             &fixture,
@@ -345,19 +450,9 @@ async fn workflow_cancel_and_daemon_stop_reap_workers_and_agents() -> Test {
         let agent = native_turn_pid(&fixture).await?;
         assert!([worker, child, agent].into_iter().all(process_alive));
         assert!(Path::new(token).is_file());
-        if stop_daemon {
+        if with_sigterm {
             let begin = Instant::now();
-            signal(&daemon.0.id().to_string(), "TERM")?;
-            let status = timeout(Duration::from_secs(6), async {
-                loop {
-                    if let Some(status) = daemon.0.try_wait()? {
-                        return Ok::<_, io::Error>(status);
-                    }
-                    sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await??;
-            assert!(status.success(), "Shutdown exited with {status}");
+            stop_daemon(&mut daemon).await?;
             assert!(begin.elapsed() <= Duration::from_secs(6));
             let phase: String = database(&fixture)?.query_row(
                 "SELECT state FROM workflow_runs WHERE run_id = ?1 AND finished_at_ms IS NOT NULL",

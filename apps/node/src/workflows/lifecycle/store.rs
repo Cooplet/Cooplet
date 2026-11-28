@@ -13,7 +13,7 @@ use crate::{
     storage::{append_event, check_next_event, event_frame_too_large, read_node_id},
 };
 
-use super::{RunReceipt, WorkerExit};
+use super::{RunReceipt, WorkerExit, WorkflowAttemptFence};
 
 pub(super) type WriteResult<T> = std::result::Result<WriteOutcome<T>, WriteError<NodeError>>;
 
@@ -21,12 +21,18 @@ pub(crate) const RUN_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 pub(crate) const CANCEL_KIND: &str = "workflow.cancel";
 const CLEANUP_CODE: &str = "cleanup_unverified";
 const CANCEL_INTENT: &str = "cancellation_requested";
+const TIMEOUT_INTENT: &str = "runtime_timeout";
 
 pub(crate) fn cancellation_requested(error: Option<&str>) -> bool {
-    let error = error.and_then(|json| serde_json::from_str::<Value>(json).ok());
-    error
-        .as_ref()
-        .is_some_and(|json| json["code"] == CLEANUP_CODE && json["detail"] == CANCEL_INTENT)
+    cleanup_has_reason(error, CANCEL_INTENT)
+}
+
+pub(crate) fn timeout_requested(error: Option<&str>) -> bool {
+    cleanup_has_reason(error, TIMEOUT_INTENT)
+}
+
+pub(crate) fn timeout_error() -> String {
+    json!({ "code": "timeout", "detail": "The workflow runtime limit expired" }).to_string()
 }
 
 pub(crate) fn interrupted_error(error: Option<&str>) -> Option<String> {
@@ -40,10 +46,14 @@ pub(crate) fn interrupted_error(error: Option<&str>) -> Option<String> {
 }
 
 fn outcome_unknown(error: Option<&str>) -> bool {
+    cleanup_has_reason(error, "effect_outcome_unknown")
+}
+
+fn cleanup_has_reason(error: Option<&str>, reason: &str) -> bool {
     let error = error.and_then(|json| serde_json::from_str::<Value>(json).ok());
-    error.as_ref().is_some_and(|json| {
-        json["code"] == CLEANUP_CODE && json["detail"] == "effect_outcome_unknown"
-    })
+    error
+        .as_ref()
+        .is_some_and(|json| json["code"] == CLEANUP_CODE && json["detail"] == reason)
 }
 
 pub(crate) fn worker_cleanup_confirmed(error: Option<&str>) -> bool {
@@ -88,8 +98,12 @@ pub(crate) fn interrupt_in_tx(
     tx: &Transaction<'_>,
     access: &WorkflowAccess,
     now: i64,
+    fence: Option<&WorkflowAttemptFence>,
 ) -> Result<()> {
     access.require_active(tx, now)?;
+    let fence = fence.filter(|fence| fence.matches(access)).ok_or_else(|| {
+        NodeError::internal("An active workflow credential has no matching attempt fence")
+    })?;
     revoke_attempt(tx, access, now)?;
     tx.execute(
         "UPDATE workflow_runs SET state = 'interrupted', updated_at_ms = ?2,
@@ -101,6 +115,34 @@ pub(crate) fn interrupt_in_tx(
             cleanup_error("effect_outcome_unknown", false).to_string(),
         ],
     )?;
+    fence.interrupt_before_commit();
+    Ok(())
+}
+
+pub(super) fn begin_worker_cleanup(
+    tx: &Transaction<'_>,
+    access: &WorkflowAccess,
+    now: i64,
+    timed_out: bool,
+) -> rusqlite::Result<()> {
+    revoke_attempt(tx, access, now)?;
+    if timed_out {
+        tx.execute(
+            "UPDATE workflow_runs SET state = 'interrupted', updated_at_ms = ?3,
+                 finished_at_ms = NULL, result_json = NULL, error_json = ?4
+             WHERE run_id = ?1 AND state = 'running' AND ?2 = (
+                 SELECT token_id FROM participant_credentials
+                 WHERE workflow_run_id = ?1 AND principal_kind = 'workflow_run'
+                 ORDER BY rowid DESC LIMIT 1
+             )",
+            params![
+                access.run_id.as_str(),
+                access.token_id.as_str(),
+                now,
+                cleanup_error(TIMEOUT_INTENT, false).to_string(),
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -307,6 +349,7 @@ pub(super) fn begin_cancel(
     now: i64,
     id: &RunId,
     expected_origin: Option<&str>,
+    fence: Option<&WorkflowAttemptFence>,
 ) -> WriteResult<Option<RunReceipt>> {
     let Some((state, finished, error, origin)) = tx
         .query_row(
@@ -334,7 +377,7 @@ pub(super) fn begin_cancel(
         }
     }
     if state == WorkflowRunState::Interrupted.as_str()
-        && cancellation_requested(error.as_deref())
+        && (cancellation_requested(error.as_deref()) || timeout_requested(error.as_deref()))
         && finished.is_none()
     {
         return Err(cleanup_unverified().into());
@@ -384,6 +427,9 @@ pub(super) fn begin_cancel(
                     cleanup_error(CANCEL_INTENT, worker_gone).to_string()
                 ],
             )?;
+            if let Some(fence) = fence {
+                fence.interrupt_before_commit();
+            }
             Ok(WriteOutcome::new(None))
         }
     }
@@ -494,6 +540,11 @@ pub(super) fn finalize_attempt(
     revoke_attempt(tx, access, now)?;
     let was_interrupted = state == WorkflowRunState::Interrupted.as_str();
     let cancelling = was_interrupted && cancellation_requested(error.as_deref());
+    let timed_out = if was_interrupted {
+        timeout_requested(error.as_deref())
+    } else {
+        matches!(exit, WorkerExit::TimedOut)
+    };
     let agents_absent: bool = tx.query_row(
         "SELECT NOT EXISTS (SELECT 1 FROM participants WHERE ephemeral_for_run_id = ?1
          AND process_ownership = 'managed' AND state != 'stopped')",
@@ -503,6 +554,8 @@ pub(super) fn finalize_attempt(
     if !(proof.worker_gone && proof.agents_gone && agents_absent && proof.token_removed) {
         let detail = if cancelling {
             CANCEL_INTENT
+        } else if timed_out {
+            TIMEOUT_INTENT
         } else if was_interrupted && outcome_unknown(error.as_deref()) {
             "effect_outcome_unknown"
         } else {
@@ -521,6 +574,8 @@ pub(super) fn finalize_attempt(
     }
     let (final_state, result, error) = if cancelling {
         (WorkflowRunState::Cancelled, None, None)
+    } else if timed_out {
+        (WorkflowRunState::Failed, None, Some(timeout_error()))
     } else if was_interrupted {
         (
             WorkflowRunState::Interrupted,

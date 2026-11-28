@@ -201,7 +201,7 @@ async fn advance_hub(
 ) -> Result<Progress> {
     let caller = match state.bridge.workflow_caller(&access.run_id).await {
         Ok(caller) => caller,
-        Err(error) if retryable_transport(&error) => return Ok(Progress::Retry),
+        Err(error) if retryable_transport(error.code()) => return Ok(Progress::Retry),
         Err(error) => return Ok(Progress::Done(Decision::Failed(error.0))),
     };
     if current.phase == Phase::Accepted {
@@ -234,19 +234,19 @@ async fn advance_hub(
                     )
                     .await?;
                 }
-                NodeRpcOutcome::Problem { problem } if problem.code == ErrorCode::Overloaded => {
-                    transition(state, access, operation, Transition::Unclaim).await?;
-                    return Ok(Progress::Retry);
-                }
-                NodeRpcOutcome::Problem { problem }
-                    if problem.code != ErrorCode::DeliveryUnknown
-                        && problem.code != ErrorCode::OperationInProgress =>
-                {
-                    return Ok(Progress::Done(Decision::Failed(Box::new(problem))));
-                }
+                NodeRpcOutcome::Problem { problem } => match send_rejection(problem.code) {
+                    SendRejection::Rearm => {
+                        transition(state, access, operation, Transition::Unclaim).await?;
+                        return Ok(Progress::Retry);
+                    }
+                    SendRejection::Probe => {}
+                    SendRejection::Terminal => {
+                        return Ok(Progress::Done(Decision::Failed(Box::new(problem))));
+                    }
+                },
                 _ => {}
             },
-            Err(error) if definite_transport_rejection(&error) => {
+            Err(error) if definite_transport_rejection(error.code()) => {
                 transition(state, access, operation, Transition::Unclaim).await?;
                 return Ok(Progress::Retry);
             }
@@ -282,7 +282,8 @@ async fn inspect_hub(
             } => decision,
             NodeRpcOutcome::Problem { problem } => {
                 let error = NodeError(Box::new(problem));
-                return if retryable_transport(&error) || error.code() == ErrorCode::DeliveryUnknown
+                return if retryable_transport(error.code())
+                    || error.code() == ErrorCode::DeliveryUnknown
                 {
                     Ok(Progress::Retry)
                 } else {
@@ -291,7 +292,7 @@ async fn inspect_hub(
             }
             _ => return Ok(Progress::Done(Decision::Unknown)),
         },
-        Err(error) if retryable_transport(&error) => return Ok(Progress::Retry),
+        Err(error) if retryable_transport(error.code()) => return Ok(Progress::Retry),
         Err(error) => return Ok(Progress::Done(Decision::Failed(error.0))),
     };
     Ok(match decision {
@@ -310,15 +311,31 @@ async fn inspect_hub(
     })
 }
 
-fn definite_transport_rejection(error: &NodeError) -> bool {
-    matches!(
-        error.code(),
-        ErrorCode::BridgeUnavailable | ErrorCode::RateLimited
-    )
+#[derive(Debug, PartialEq, Eq)]
+enum SendRejection {
+    Rearm,
+    Probe,
+    Terminal,
 }
 
-fn retryable_transport(error: &NodeError) -> bool {
-    definite_transport_rejection(error) || error.code() == ErrorCode::Overloaded
+fn send_rejection(code: ErrorCode) -> SendRejection {
+    match code {
+        // The Hub emits these before the question write is admitted.
+        ErrorCode::BridgeUnavailable | ErrorCode::RateLimited | ErrorCode::Overloaded => {
+            SendRejection::Rearm
+        }
+        // The write may already have run. Only an authoritative read can settle it.
+        ErrorCode::DeliveryUnknown | ErrorCode::OperationInProgress => SendRejection::Probe,
+        _ => SendRejection::Terminal,
+    }
+}
+
+fn definite_transport_rejection(code: ErrorCode) -> bool {
+    matches!(code, ErrorCode::BridgeUnavailable | ErrorCode::RateLimited)
+}
+
+fn retryable_transport(code: ErrorCode) -> bool {
+    definite_transport_rejection(code) || code == ErrorCode::Overloaded
 }
 
 #[derive(Clone)]
@@ -369,4 +386,28 @@ fn until(deadline_ms: i64) -> Result<Duration> {
     Ok(Duration::from_millis(
         u64::try_from(wait).unwrap_or_default(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SendRejection, send_rejection};
+    use cooplet_protocol::ErrorCode;
+
+    #[test]
+    fn hub_ask_rearms_before_admission_and_only_probes_ambiguous_writes() {
+        for code in [
+            ErrorCode::BridgeUnavailable,
+            ErrorCode::RateLimited,
+            ErrorCode::Overloaded,
+        ] {
+            assert_eq!(send_rejection(code), SendRejection::Rearm);
+        }
+        for code in [ErrorCode::DeliveryUnknown, ErrorCode::OperationInProgress] {
+            assert_eq!(send_rejection(code), SendRejection::Probe);
+        }
+        assert_eq!(
+            send_rejection(ErrorCode::Forbidden),
+            SendRejection::Terminal
+        );
+    }
 }

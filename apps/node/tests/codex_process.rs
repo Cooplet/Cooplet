@@ -691,6 +691,26 @@ async fn app_server_fixture() -> Test {
                 saved = true;
                 fs::write(cwd.join("fixture-rollout"), "saved fixture")?;
                 turn_count += 1;
+                if mode == "workflow-native-busy" && turn_count == 1 {
+                    send(&mut ws, json!({"id":req["id"], "error":{
+                        "code":-32603,"message":"failed to submit turn input: ActiveTurnOutputSchemaMismatch",
+                    }})).await?;
+                    send(
+                        &mut ws,
+                        json!({"method":"turn/started","params":{"threadId":native_thread,
+                        "turn":{"id":"prior-native-turn"}}}),
+                    )
+                    .await?;
+                    fs::write(cwd.join("native-busy"), b"busy")?;
+                    wait_for_fixture_release(&cwd, "release-native-busy").await?;
+                    send(
+                        &mut ws,
+                        json!({"method":"turn/completed","params":{"threadId":native_thread,
+                        "turn":{"id":"prior-native-turn","status":"completed","items":[]}}}),
+                    )
+                    .await?;
+                    continue;
+                }
                 let turn_id = if matches!(mode.as_str(), "workflow" | "workflow-queue") {
                     format!("workflow-turn-{turn_count}")
                 } else {
@@ -712,7 +732,19 @@ async fn app_server_fixture() -> Test {
                     })
                     .await?;
                 }
-                let text = if mode == "workflow-feature" {
+                if mode == "workflow-native-cleanup-fault" {
+                    fs::write(cwd.join("native-result-pending"), b"pending")?;
+                    wait_for_fixture_release(&cwd, "release-native-result").await?;
+                }
+                let text = if mode == "workflow-native-96-kib" {
+                    "x".repeat(96 * 1024)
+                } else if mode == "workflow-native-under-limit" {
+                    "x".repeat(1_200_000)
+                } else if mode == "workflow-native-over-limit" {
+                    "x".repeat(3_200_000)
+                } else if mode == "workflow-native-escaped-over-limit" {
+                    "\"".repeat(1_700_000)
+                } else if mode == "workflow-feature" {
                     workflows::feature_turn(&root, &cwd, &req).await?
                 } else if mode == "workflow" {
                     json!({"answer":42,"payload":"x".repeat(300 * 1024)}).to_string()
@@ -750,6 +782,17 @@ async fn app_server_fixture() -> Test {
         };
         send(&mut ws, json!({"id":req["id"],"result":response})).await?;
     }
+    Ok(())
+}
+
+async fn wait_for_fixture_release(dir: &Path, name: &str) -> Test {
+    timeout(WAIT, async {
+        let path = dir.join(name);
+        while !path.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
     Ok(())
 }
 

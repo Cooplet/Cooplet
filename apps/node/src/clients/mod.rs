@@ -418,6 +418,36 @@ pub enum TurnFinishStatus {
     Completed,
     Failed,
     Cancelled,
+    /// Native completion is proven, but its output exceeds the retained budget.
+    ResultTooLarge,
+}
+
+pub(crate) struct BoundedTurnText(Option<String>);
+
+impl Default for BoundedTurnText {
+    fn default() -> Self {
+        Self(Some(String::new()))
+    }
+}
+
+impl BoundedTurnText {
+    pub(crate) fn push(&mut self, text: &str) {
+        let Some(value) = &mut self.0 else {
+            return;
+        };
+        if text.len() <= crate::workflows::MAX_RESULT_BYTES - value.len() {
+            value.push_str(text);
+        } else {
+            self.0 = None;
+        }
+    }
+
+    pub(crate) fn finish(self, status: TurnFinishStatus) -> (TurnFinishStatus, String) {
+        match self.0 {
+            Some(text) => (status, text),
+            None => (TurnFinishStatus::ResultTooLarge, String::new()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

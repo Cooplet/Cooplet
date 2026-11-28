@@ -26,7 +26,7 @@ use crate::{
     storage::revoke_participant_credentials,
     workflows::{
         agents::{RUN_ONCE, SPAWN, verify_owned},
-        lifecycle::interrupt_in_tx,
+        lifecycle::{WorkflowAttemptFence, interrupt_in_tx},
         publish_operation_finished,
     },
 };
@@ -101,6 +101,7 @@ pub(crate) struct WorkflowOpenRequest {
     pub create: CreateAgentRequest,
     pub ephemeral: bool,
     pub structured_output: bool,
+    pub fence: Option<WorkflowAttemptFence>,
 }
 
 pub(crate) enum WorkflowOpenResult {
@@ -118,6 +119,7 @@ enum WorkflowOpenMode {
 struct WorkflowOpen<'a> {
     access: &'a WorkflowAccess,
     mode: WorkflowOpenMode,
+    fence: Option<WorkflowAttemptFence>,
 }
 
 struct OpenEffect<'a> {
@@ -272,7 +274,11 @@ impl AgentService {
             OpenEffect {
                 operation,
                 guard: None,
-                workflow: Some(WorkflowOpen { access, mode }),
+                workflow: Some(WorkflowOpen {
+                    access,
+                    mode,
+                    fence: request.fence,
+                }),
                 admission: Some(admission),
                 reserved,
             },
@@ -324,6 +330,7 @@ impl AgentService {
                     workflow: Some(WorkflowOpen {
                         access,
                         mode: WorkflowOpenMode::Reopen,
+                        fence: None,
                     }),
                     admission: Some(admission),
                     reserved: None,
@@ -1061,6 +1068,7 @@ impl AgentService {
         let saved = error.clone();
         let mode = workflow.map(|intent| intent.mode);
         let access = workflow.map(|intent| intent.access.clone());
+        let fence = workflow.and_then(|intent| intent.fence.clone());
         let write = self
             .0
             .operations
@@ -1096,7 +1104,7 @@ impl AgentService {
                         op.unknown(tx, now, Some(&saved))?;
                         if let Some(access) = &access {
                             match access.require_active(tx, now) {
-                                Ok(()) => interrupt_in_tx(tx, access, now)?,
+                                Ok(()) => interrupt_in_tx(tx, access, now, fence.as_ref())?,
                                 Err(error) if error.code() == ErrorCode::Unauthorized => (),
                                 Err(error) => return Err(error.into()),
                             }

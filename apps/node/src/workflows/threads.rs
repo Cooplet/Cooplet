@@ -445,8 +445,12 @@ async fn send_attachment(
     let file = blobs::open_workflow_blob(state, access, local).await?;
     let _slot = state.tasks.try_acquire_upload_slot()?;
     let mut closing = state.workflows.attempt_closing(access).await?;
-    let caller = state.bridge.workflow_blob_caller(&access.run_id).await?;
-    let connection = state.bridge.connection()?;
+    let caller = match state.bridge.workflow_blob_caller(&access.run_id).await {
+        Ok(caller) => caller,
+        Err(error) if admission.is_expired() => return Err(journal::EffectError::Stale(error)),
+        Err(error) => return Err(journal::hub_problem(error).into()),
+    };
+    let connection = state.bridge.connection().map_err(journal::hub_problem)?;
     let dispatch = Dispatch::for_blob(local)?;
     journal::begin_dispatch(state, access, operation, &dispatch).await?;
     if admission.is_expired() {
@@ -485,7 +489,9 @@ async fn send_attachment(
                 ErrorCode::DeliveryUnknown | ErrorCode::OperationInProgress
             ) =>
         {
-            Err(NodeError(problem).into())
+            Err(journal::EffectError::Failed(journal::hub_problem(
+                NodeError(problem),
+            )))
         }
         _ => confirm(state, access, admission, operation, &dispatch).await,
     }

@@ -28,7 +28,7 @@ use crate::{
     storage::revoke_participant_credentials,
     workflows::{
         agents::{STOP, WorkflowAgentCleanup, recover_run_once, verify_owned},
-        lifecycle::interrupt_in_tx,
+        lifecycle::{WorkflowAttemptFence, interrupt_in_tx},
         publish_operation_finished,
     },
 };
@@ -160,6 +160,7 @@ impl AgentService {
         key: &str,
         id: ParticipantId,
         admission: &AdmissionGuard,
+        fence: Option<WorkflowAttemptFence>,
     ) -> Result<StopAgentResponse> {
         let guard = self
             .0
@@ -170,7 +171,7 @@ impl AgentService {
             id,
             StopAgentRequest::default(),
             Some(admission),
-            Some(access),
+            Some((access, fence)),
         )
         .await
     }
@@ -181,7 +182,7 @@ impl AgentService {
         id: ParticipantId,
         request: StopAgentRequest,
         admission: Option<&AdmissionGuard>,
-        access: Option<WorkflowAccess>,
+        workflow: Option<(WorkflowAccess, Option<WorkflowAttemptFence>)>,
     ) -> Result<StopAgentResponse> {
         let op = &guard.operation;
         if let Some(value) = self.0.operations.lookup(op).await? {
@@ -192,7 +193,7 @@ impl AgentService {
         let live = self.live_session(&id);
         let write_op = op.clone();
         let write_admission = admission.cloned();
-        let write_access = access.clone();
+        let write_access = workflow.as_ref().map(|(access, _)| access.clone());
         let reserve = self
             .0
             .db
@@ -332,11 +333,11 @@ impl AgentService {
                             )
                             .await;
                         }
-                        let response = self.persist_stop(&row, clean, op, access.clone()).await;
+                        let response = self.persist_stop(&row, clean, op, workflow.clone()).await;
                         let response = self
                             .confirm_operation(op, response, "stop_result_unconfirmed")
                             .await?;
-                        if !clean && access.is_some() {
+                        if !clean && workflow.is_some() {
                             Err(unknown("workflow_agent_cleanup_unverified"))
                         } else {
                             Ok(response)
@@ -466,7 +467,7 @@ impl AgentService {
         row: &ParticipantRow,
         clean: bool,
         operation: &Operation,
-        access: Option<WorkflowAccess>,
+        workflow: Option<(WorkflowAccess, Option<WorkflowAttemptFence>)>,
     ) -> Result<StopAgentResponse> {
         let now = now_ms().map_err(NodeError::from)?;
         let id = row.id.clone();
@@ -511,14 +512,14 @@ impl AgentService {
                     StopDisposition::CleanupUnverified
                 };
                 let response = stop_response(&operation, &row, disposition);
-                if let Some(access) = &access {
+                if let Some((access, fence)) = &workflow {
                     if clean {
                         operation.succeed(tx, now, &response)?;
                     } else {
                         let problem = unknown("workflow_agent_cleanup_unverified");
                         operation.unknown(tx, now, Some(&problem))?;
                         match access.require_active(tx, now) {
-                            Ok(()) => interrupt_in_tx(tx, access, now)?,
+                            Ok(()) => interrupt_in_tx(tx, access, now, fence.as_ref())?,
                             Err(error) if error.code() == ErrorCode::Unauthorized => (),
                             Err(error) => return Err(error.into()),
                         }
