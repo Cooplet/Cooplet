@@ -17,11 +17,12 @@ use crate::{
 
 /// Lightweight wake-up emitted after a transaction commits an event row.
 /// Subscribers read full envelopes from `ReadPool`, keeping the broadcast ring
-/// fixed-size regardless of payload sizes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// independent of payload sizes.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventNotice {
     pub seq: u64,
     pub kind: EventKind,
+    pub aggregate_id: Arc<str>,
 }
 
 #[derive(Debug)]

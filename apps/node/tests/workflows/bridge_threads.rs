@@ -29,8 +29,8 @@ async fn workflow_thread_relays_files_once_after_a_lost_http_ack() -> TestResult
         .await?;
     let epoch = online_epoch(&hub.admin, &enrollment.node_id).await?;
 
-    let (owner, launcher) = service(&hub, "workflow-owner", &enrollment.node_id).await?;
-    let (outsider, other) = service(&hub, "workflow-outsider", &enrollment.node_id).await?;
+    let (owner, launcher) = service(&hub, "workflow-owner", &enrollment.node_id, false).await?;
+    let (outsider, other) = service(&hub, "workflow-outsider", &enrollment.node_id, false).await?;
     let receipt: Value = launcher
         .post_json(
             "/v1/workflows/runs",
@@ -185,7 +185,7 @@ async fn workflow_thread_revoked_hub_origin_settles_the_pending_relay() -> TestR
         .post_json("/v1/bridge/enroll", &hub.binding(&enrollment), None)
         .await?;
     online_epoch(&hub.admin, &enrollment.node_id).await?;
-    let (owner, launcher) = service(&hub, "relay-owner", &enrollment.node_id).await?;
+    let (owner, launcher) = service(&hub, "relay-owner", &enrollment.node_id, true).await?;
     let tokens: Value = hub
         .admin
         .get_json(&format!("/v1/principals/{owner}/tokens"), &[])
@@ -232,6 +232,7 @@ async fn workflow_thread_revoked_hub_origin_settles_the_pending_relay() -> TestR
     let completed = run_state(&node, &run_id, "completed").await?;
     assert_eq!(completed["result"]["rejection"], "forbidden");
     assert_eq!(completed["result"]["local_size_bytes"], 3);
+    assert_eq!(completed["result"]["ask_replay"], 403);
     let settled: Value = node.get_json(&operation, &[]).await?;
     assert_eq!(settled["state"], "failed");
     assert_eq!(
@@ -261,11 +262,12 @@ async fn service(
     hub: &BridgeHub,
     name: &str,
     node_id: &NodeId,
+    with_mailbox: bool,
 ) -> TestResult<(ServicePrincipalId, CoopletClient)> {
     let scopes = ["manage"];
     let principal: Value = hub.admin.post_json(
         "/v1/principals",
-        &json!({ "kind": "service", "username": name, "display_name": name, "scopes": scopes, "allowed_nodes": [node_id] }),
+        &json!({ "kind": "service", "username": name, "display_name": name, "with_participant": with_mailbox, "scopes": scopes, "allowed_nodes": [node_id] }),
         Some(&format!("create-{name}")),
     ).await?;
     let id = ServicePrincipalId::parse(field(&principal, "principal_id")?)?;

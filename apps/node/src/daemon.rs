@@ -34,7 +34,8 @@ impl Node {
             .blobs()
             .ok_or_else(|| io::Error::other("Node blob storage was not initialized"))?
             .clone();
-        let operations = OperationBook::new(db.clone(), reads.clone());
+        let (shutdown, stopping) = watch::channel(false);
+        let operations = OperationBook::with_shutdown(db.clone(), reads.clone(), stopping);
         let config = AgentConfig {
             node_id: open.info.node_id.clone(),
             endpoint: open.operator.address()?,
@@ -57,7 +58,6 @@ impl Node {
             agents.clone(),
             operations.clone(),
         )?;
-        let (shutdown, _) = watch::channel(false);
         let workflows = Arc::new(WorkflowService::new(
             open.auth.clone(),
             reads.clone(),

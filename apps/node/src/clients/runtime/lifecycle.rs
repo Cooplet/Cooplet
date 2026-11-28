@@ -294,6 +294,7 @@ impl AgentService {
         id: ParticipantId,
         admission: &AdmissionGuard,
         structured_output: bool,
+        fence: WorkflowAttemptFence,
     ) -> Result<()> {
         let _mutation = self.mutation(&id)?;
         let previous = self.participant_row(&id).await?;
@@ -330,7 +331,7 @@ impl AgentService {
                     workflow: Some(WorkflowOpen {
                         access,
                         mode: WorkflowOpenMode::Reopen,
-                        fence: None,
+                        fence: Some(fence),
                     }),
                     admission: Some(admission),
                     reserved: None,
@@ -569,7 +570,16 @@ impl AgentService {
         let previous_ownership = plan.previous.as_ref().map(|previous| previous.ownership);
         let preparation = OpenPreparation::default();
         let result = self
-            .start_open(&plan, key, &attempt.credential, &preparation, admission)
+            .start_open(
+                &plan,
+                key,
+                &attempt.credential,
+                &preparation,
+                admission,
+                workflow
+                    .and_then(|open| open.fence.as_ref())
+                    .map(WorkflowAttemptFence::closing),
+            )
             .await;
         let (opened, mode) = match result {
             Ok(opened) => opened,
@@ -807,6 +817,7 @@ impl AgentService {
         credential: &Credential,
         preparation: &OpenPreparation,
         admission: Option<&AdmissionGuard>,
+        mut closing: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<(OpenedSession, ParticipantState)> {
         let state_dir = self.0.config.state_dir.clone();
         let prep_key = key.clone();
@@ -859,12 +870,22 @@ impl AgentService {
                 // Keep the adapter future alive until we sample what it was
                 // awaiting. Its preparation worker may have completed without
                 // returning control to the adapter before the timed-out poll.
-                let outcome = tokio::time::timeout(OPEN_REQUEST_TIMEOUT, opening.as_mut())
-                    .await
-                    .map_err(|_| NativeOpenTimeout {
-                        admission_closed: admission.is_some_and(AdmissionGuard::is_expired),
-                        awaiting_managed_preparation: preparation.awaiting_managed_preparation(),
-                    });
+                let closed = async {
+                    if let Some(closing) = &mut closing {
+                        let _ = closing.wait_for(|closed| *closed).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    () = closed => return Err(unknown("workflow_closed_during_native_open")),
+                    result = tokio::time::timeout(OPEN_REQUEST_TIMEOUT, opening.as_mut()) => result,
+                }
+                .map_err(|_| NativeOpenTimeout {
+                    admission_closed: admission.is_some_and(AdmissionGuard::is_expired),
+                    awaiting_managed_preparation: preparation.awaiting_managed_preparation(),
+                });
                 Ok(outcome)
             })
             .await;

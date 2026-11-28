@@ -61,6 +61,13 @@ function apiProblem(body, status) {
 		interruption: status === 401 || code === "delivery_unknown" || code === "operation_in_progress"
 	});
 }
+function uncertainRead(error) {
+	if (error instanceof WorkflowError && !error.interruption) return new WorkflowError(error.code, error.message, {
+		...error.status !== void 0 ? { status: error.status } : {},
+		interruption: true
+	});
+	return error;
+}
 function segment(value) {
 	if (value === "" || value === "." || value === "..") throw new WorkflowError("invalid_request", "Invalid resource identifier");
 	return encodeURIComponent(value);
@@ -299,13 +306,6 @@ var OperationEvents = class {
 		this.#stream?.abort();
 	}
 };
-function uncertainRead(error) {
-	if (error instanceof WorkflowError && !error.interruption) return new WorkflowError(error.code, error.message, {
-		...error.status !== void 0 ? { status: error.status } : {},
-		interruption: true
-	});
-	return error;
-}
 function protocolError(message) {
 	return new WorkflowError("workflow_protocol", message, { interruption: true });
 }
@@ -338,7 +338,6 @@ var WorkflowSession = class {
 	#env;
 	#attempt;
 	#events;
-	#checkpoints = /* @__PURE__ */ new Map();
 	#active = /* @__PURE__ */ new Set();
 	#logs = /* @__PURE__ */ new Set();
 	#logError;
@@ -352,23 +351,6 @@ var WorkflowSession = class {
 		const { runPath } = this.transport;
 		const run = await this.transport.readJson(runPath);
 		if (!isRecord(run) || run.run_id !== this.#env.runId || run.state !== "running" || !Object.hasOwn(run, "params")) throw new WorkflowError("workflow_interrupted", "The workflow attempt is not active", { interruption: true });
-		let after;
-		do {
-			const query = after === void 0 ? "" : `?after=${encodeURIComponent(after)}`;
-			const page = await this.transport.readJson(`${runPath}/steps${query}`);
-			if (!isRecord(page) || !Array.isArray(page.items)) throw invalidCheckpoint();
-			let last = after;
-			for (const checkpoint of page.items) {
-				if (!isRecord(checkpoint) || typeof checkpoint.step_key !== "string" || !validKey(checkpoint.step_key) || last !== void 0 && checkpoint.step_key <= last || checkpoint.status !== "completed" && checkpoint.status !== "failed" || !Object.hasOwn(checkpoint, "result_json")) throw invalidCheckpoint();
-				last = checkpoint.step_key;
-				this.#checkpoints.set(last, {
-					status: checkpoint.status,
-					json: JSON.stringify(checkpoint.result_json)
-				});
-			}
-			if (page.next_after !== void 0 && (page.next_after !== last || page.next_after === after)) throw invalidCheckpoint();
-			after = page.next_after;
-		} while (after !== void 0);
 		return run.params;
 	}
 	context() {
@@ -396,17 +378,22 @@ var WorkflowSession = class {
 		this.#attempt.signal.throwIfAborted();
 		if (!validKey(key)) throw new WorkflowError("invalid_step_key", "Invalid workflow step key");
 		if (this.#active.has(key)) throw new WorkflowError("step_in_progress", `Workflow step "${key}" is already running`);
-		const checkpoint = this.#checkpoints.get(key);
-		if (checkpoint) {
-			const result = JSON.parse(checkpoint.json);
-			if (checkpoint.status === "completed") return result;
-			throw savedFailure(result);
-		}
 		const path = `${this.transport.runPath}/steps`;
 		const jsonKey = JSON.stringify(key);
 		this.#active.add(key);
 		let open = true;
 		try {
+			const page = await this.transport.readJson(`${path}?key=${encodeURIComponent(key)}`).catch((error) => {
+				throw uncertainRead(error);
+			});
+			if (!isRecord(page) || !Array.isArray(page.items) || page.items.length > 1 || page.next_after !== void 0) throw invalidCheckpoint();
+			if (page.items.length) {
+				const checkpoint = page.items[0];
+				if (!isRecord(checkpoint) || checkpoint.step_key !== key || !Object.hasOwn(checkpoint, "result_json")) throw invalidCheckpoint();
+				if (checkpoint.status === "completed") return checkpoint.result_json;
+				if (checkpoint.status === "failed") throw savedFailure(checkpoint.result_json);
+				throw invalidCheckpoint();
+			}
 			await this.transport.post(path, {
 				phase: "started",
 				step_key: key
@@ -414,17 +401,17 @@ var WorkflowSession = class {
 			let json;
 			try {
 				const value = await fn(this.#stepContext(key, () => open));
+				open = false;
 				this.#attempt.signal.throwIfAborted();
 				json = wireJson(value, RESULT_BYTES);
 			} catch (error) {
+				open = false;
 				if (this.#attempt.signal.aborted || interrupted(error)) throw error;
 				const failure = wireJson(this.describe(error));
-				await this.#checkpoint(path, key, jsonKey, "failed", failure);
+				await this.#checkpoint(path, jsonKey, "failed", failure);
 				throw error;
-			} finally {
-				open = false;
 			}
-			await this.#checkpoint(path, key, jsonKey, "completed", json);
+			await this.#checkpoint(path, jsonKey, "completed", json);
 			return JSON.parse(json);
 		} catch (error) {
 			if (interrupted(error)) this.#attempt.abort(error);
@@ -433,12 +420,8 @@ var WorkflowSession = class {
 			this.#active.delete(key);
 		}
 	}
-	async #checkpoint(path, key, jsonKey, status, json) {
+	async #checkpoint(path, jsonKey, status, json) {
 		await this.transport.postJson(path, `{"phase":"${status}","step_key":${jsonKey},"result_json":${json}}`);
-		this.#checkpoints.set(key, {
-			status,
-			json
-		});
 	}
 	#stepContext(stepKey, isOpen) {
 		const { runId, cwd } = this.#env;

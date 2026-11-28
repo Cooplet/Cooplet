@@ -12,7 +12,7 @@ use crate::{
     error::HubError,
     storage::{
         operations::{self, NewOperation},
-        sql::{parse_col, parse_opt_json, read_verified_tx_with_clock},
+        sql::{parse_opt_json, read_verified_tx_with_clock},
     },
 };
 
@@ -295,30 +295,5 @@ impl AnswerHint {
         if let Some(bridge) = state.bridge.live() {
             bridge.notify_workflow_answer(&self.node_id, self.question_id);
         }
-    }
-}
-
-pub(super) async fn notify_recovered_answer(state: &AppState, question_id: MessageId) {
-    let lookup = question_id.clone();
-    let target = state
-        .reads
-        .read(move |db| {
-            Ok(db
-                .query_row(
-                    "SELECT m.sender_node_id FROM hub_messages AS m
-             JOIN operations AS o ON o.operation_id = m.operation_id
-             WHERE m.message_id = ?1 AND o.kind = ?2 AND m.sender_node_id IS NOT NULL",
-                    params![lookup.as_str(), KIND],
-                    |row| parse_col(row, 0),
-                )
-                .optional()?)
-        })
-        .await;
-    if let Ok(Some(node_id)) = target {
-        AnswerHint {
-            node_id,
-            question_id,
-        }
-        .notify(state);
     }
 }

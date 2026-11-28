@@ -445,9 +445,11 @@ pub(crate) fn finish_cancel_receipts(
         state: WorkflowRunState::Cancelled,
     })
     .map_err(sql_json)?;
+    // SQLite needs the partial index predicate verbatim to skip terminal operations.
     tx.execute(
         "UPDATE operations SET state = 'succeeded', updated_at_ms = ?3, result_json = ?4
-         WHERE kind = ?1 AND resource_id = ?2 AND state = 'in_progress'",
+         WHERE kind = ?1 AND resource_id = ?2 AND state = 'in_progress'
+           AND state IN ('accepted','in_progress')",
         params![CANCEL_KIND, id.as_str(), now, receipt],
     )?;
     Ok(())

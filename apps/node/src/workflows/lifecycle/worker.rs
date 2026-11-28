@@ -208,21 +208,17 @@ pub(super) async fn wait_for_worker(
 }
 
 async fn wait_for_exit(process: &ProcessHandle) {
-    #[cfg(target_os = "linux")]
-    if let Ok(pidfd) = process.try_open_pidfd()
-        && let Ok((reader, writer)) = io::pipe()
+    // Subscribe before probing so an exit between the probe and wait is retained.
+    // SIGCHLD is shared by the runtime and does not occupy a blocking thread.
+    if let Ok(mut children) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
     {
-        let wait =
-            tokio::task::spawn_blocking(move || cooplet_platform::poll_pidfds(&[&pidfd], &reader));
-        // Dropping the async waiter closes the wake pipe, unblocking poll.
-        // Keep the writer until poll returns on the normal exit path.
-        let result = wait.await;
-        drop(writer);
-        if result.is_ok_and(|result| result.is_ok_and(|ready| !ready.exited.is_empty())) {
-            return;
+        while process.observe_exit().is_ok_and(|exited| !exited) {
+            if children.recv().await.is_none() {
+                break;
+            }
         }
     }
-    // poll only when pidfds are unavailable (for example an older kernel).
+    // Keep observing if the signal facility is unavailable.
     while process.observe_exit().is_ok_and(|exited| !exited) {
         tokio::time::sleep(EXIT_RECHECK).await;
     }

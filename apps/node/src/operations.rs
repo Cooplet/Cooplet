@@ -12,7 +12,7 @@ use cooplet_storage::{DbActor, ReadPool, StorageError, WriteError, WriteFailure,
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::{
     error::{NodeError, Result},
@@ -67,6 +67,7 @@ pub struct OperationBook {
     reads: ReadPool,
     active: Arc<Mutex<ActiveOperations>>,
     workflow_completions: broadcast::Sender<OperationId>,
+    shutdown: watch::Receiver<bool>,
 }
 
 #[derive(Clone)]
@@ -127,11 +128,20 @@ impl OperationGuard {
 
 impl OperationBook {
     pub fn new(db: DbActor, reads: ReadPool) -> Self {
+        Self::with_shutdown(db, reads, watch::channel(false).1)
+    }
+
+    pub(crate) fn with_shutdown(
+        db: DbActor,
+        reads: ReadPool,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
         Self {
             db,
             reads,
             active: Arc::default(),
             workflow_completions: broadcast::channel(256).0,
+            shutdown,
         }
     }
 
@@ -324,6 +334,37 @@ impl OperationBook {
         self.reads
             .read(move |conn| Ok(operation.lookup_state(conn)))
             .await?
+    }
+
+    /// Record evidence already obtained from a managed process. Queue behind older writes
+    /// and repeat the caller's idempotent transaction if its commit was ambiguous.
+    pub(crate) async fn record_proof<T, F>(&self, write: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Transaction<'_>) -> std::result::Result<WriteOutcome<T>, WriteError<NodeError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let write = Arc::new(write);
+        let mut delay = Duration::from_millis(20);
+        loop {
+            let attempt = write.clone();
+            match self.db.write_wait(move |tx| attempt(tx)).await {
+                Err(WriteFailure::Storage(
+                    StorageError::CommitFailed(_)
+                    | StorageError::WriteOutcomeUnknown
+                    | StorageError::StorageFull,
+                )) if !*self.shutdown.borrow() => {
+                    if delay == Duration::from_millis(20) {
+                        tracing::warn!("Retrying the workflow journal after a storage error");
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+                result => return result.map_err(Into::into),
+            }
+        }
     }
 
     /// Wait briefly for capacity on a finalizing write after an external effect.

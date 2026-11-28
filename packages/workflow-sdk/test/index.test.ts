@@ -29,7 +29,7 @@ it('isolates concurrent step contexts and retries a lost receipt with the same b
   const received = new Map<string, string[]>();
   const seen = mockNode(async (request) => {
     if (request.url.pathname.endsWith('/steps')) {
-      return empty();
+      return request.method === 'GET' ? Response.json({ items: [] }) : empty();
     }
     expect(request.url.pathname).toBe('/v1/agents/run-once');
     const { prompt } = requestJson(request);
@@ -73,7 +73,16 @@ it('isolates concurrent step contexts and retries a lost receipt with the same b
 it('rejects overlapping step keys and closes a step context as soon as the callback completes', async () => {
   const held = deferred<void>();
   const entered = deferred<void>();
-  const seen = mockNode(() => empty());
+  let saved = false;
+  const seen = mockNode((request) => {
+    if (request.method === 'GET') {
+      return Response.json({
+        items: saved ? [{ step_key: 'part:_', status: 'completed', result_json: null }] : [],
+      });
+    }
+    saved = requestJson(request).phase === 'completed';
+    return empty();
+  });
   const ctx = session().context();
   let late: (() => Promise<unknown>) | undefined;
   const first = ctx.step('part:_', async (step) => {
@@ -95,18 +104,46 @@ it('rejects overlapping step keys and closes a step context as soon as the callb
   await expect(first).resolves.toBeNull();
   await expect(ctx.step('part:_', () => Promise.resolve('second'))).resolves.toBeNull();
   await expect(late?.()).rejects.toThrow('The workflow step has already finished');
-  expect(seen.map(requestJson)).toEqual([
+  expect(seen.filter((req) => req.method === 'POST').map(requestJson)).toEqual([
     { phase: 'started', step_key: 'part:_' },
     { phase: 'completed', step_key: 'part:_', result_json: null },
   ]);
 });
 
-it('loads all checkpoint pages, replays JSON null and reproduces the original failed checkpoint', async () => {
+it('closes the step context while the failed checkpoint is being written', async () => {
+  const saving = deferred<void>();
+  const release = deferred<void>();
+  const seen = mockNode(async (request) => {
+    if (request.method === 'GET') return Response.json({ items: [] });
+    if (requestJson(request).phase === 'failed') {
+      saving.fulfill();
+      await release.promise;
+    }
+    return empty();
+  });
+  let late: (() => Promise<unknown>) | undefined;
+  const step = session()
+    .context()
+    .step('failed', (s) => {
+      late = () => s.agents.runOnce({ prompt: 'Late' });
+      return Promise.reject(new Error('callback failed'));
+    });
+  await saving.promise;
+  try {
+    await expect(late?.()).rejects.toMatchObject({ code: 'step_closed' });
+    expect(seen.some((req) => req.url.pathname === '/v1/agents/run-once')).toBe(false);
+  } finally {
+    release.fulfill();
+    await expect(step).rejects.toThrow('callback failed');
+  }
+});
+
+it('reads only the requested checkpoint and replays its exact result or failure', async () => {
   const seen = mockNode((request) => {
     if (request.url.pathname === runPath) {
       return Response.json({ run_id: runId, state: 'running', params: { run: 'again' } });
     }
-    if (request.url.searchParams.get('after') === 'a:0') {
+    if (request.url.searchParams.get('key') === 'b') {
       return Response.json({
         items: [
           {
@@ -119,7 +156,6 @@ it('loads all checkpoint pages, replays JSON null and reproduces the original fa
     }
     return Response.json({
       items: [{ step_key: 'a:0', status: 'completed', result_json: null }],
-      next_after: 'a:0',
     });
   });
   const client = session();
@@ -131,7 +167,7 @@ it('loads all checkpoint pages, replays JSON null and reproduces the original fa
     code: 'chosen',
     message: 'saved failure',
   });
-  expect(seen.map((request) => request.url.search)).toEqual(['', '', '?after=a%3A0']);
+  expect(seen.map((request) => request.url.search)).toEqual(['', '?key=a%3A0', '?key=b']);
 });
 
 it('reads receipts after subscribing and observes notifications delivered during an older pending read', async () => {
@@ -147,7 +183,7 @@ it('reads receipts after subscribing and observes notifications delivered during
   mockNode((request) => {
     const { pathname } = request.url;
     if (pathname.endsWith('/steps')) {
-      return empty();
+      return request.method === 'GET' ? Response.json({ items: [] }) : empty();
     }
     if (pathname.endsWith('/ask')) {
       return Response.json({ operation_id: requestJson(request).prompt }, { status: 202 });
@@ -215,7 +251,7 @@ it('drops a pruned cursor and reconciles a missed completion without polling', a
   mockNode((request) => {
     const { pathname } = request.url;
     if (pathname.endsWith('/steps')) {
-      return empty();
+      return request.method === 'GET' ? Response.json({ items: [] }) : empty();
     }
     if (pathname === '/v1/agents/run-once') {
       return Response.json({ operation_id: 'lost' }, { status: 202 });
@@ -302,7 +338,7 @@ it('does not turn an HTTP error reading an admitted operation into a durable fai
     }
     const path = request.url.pathname;
     if (path.endsWith('/steps')) {
-      return empty();
+      return request.method === 'GET' ? Response.json({ items: [] }) : empty();
     }
     if (path === '/v1/agents/run-once') {
       return Response.json({ operation_id: 'admitted' }, { status: 202 });
@@ -387,7 +423,7 @@ it('uses the actual Thread and blob wire fields and does not count reads as muta
   const seen = mockNode((request) => {
     const { pathname } = request.url;
     if (pathname.endsWith('/steps')) {
-      return empty();
+      return request.method === 'GET' ? Response.json({ items: [] }) : empty();
     }
     if (pathname === '/v1/blobs') {
       expect(request.headers.get('X-Cooplet-Filename')).toBe('example%20file.json');

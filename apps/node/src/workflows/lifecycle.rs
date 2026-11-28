@@ -91,6 +91,10 @@ struct Attempt {
 pub(crate) struct WorkflowAttemptFence(Arc<Attempt>);
 
 impl WorkflowAttemptFence {
+    pub(crate) fn closing(&self) -> watch::Receiver<bool> {
+        self.0.closing.subscribe()
+    }
+
     fn matches(&self, access: &WorkflowAccess) -> bool {
         self.0.access.run_id == access.run_id && self.0.access.token_id == access.token_id
     }
@@ -528,6 +532,13 @@ impl WorkflowService {
             .map(WorkflowAttemptFence)
     }
 
+    pub(crate) async fn active_fence(
+        &self,
+        access: &WorkflowAccess,
+    ) -> Result<WorkflowAttemptFence> {
+        self.current(access).await.map(WorkflowAttemptFence)
+    }
+
     pub(crate) async fn admission(&self, access: &WorkflowAccess) -> Result<AdmissionGuard> {
         let attempt = self.current(access).await?;
         if attempt.admission.is_expired() || *self.shutting_down.borrow() {
@@ -673,10 +684,9 @@ impl WorkflowService {
         };
         let access = attempt.access.clone();
         let requested_stop = attempt.stop.clone();
-        let mut attempts = self.attempts.lock().await;
         if let Err(error) = self
             .operations
-            .finalize(move |tx| {
+            .record_proof(move |tx| {
                 let requested = (*requested_stop.borrow()).map(WorkerExit::Stop);
                 let exit = if matches!(exit, WorkerExit::TimedOut) {
                     &exit
@@ -695,7 +705,7 @@ impl WorkflowService {
         {
             tracing::warn!(%error, run_id = %run, "Could not finalize workflow state after worker cleanup");
         }
-        attempts.remove(&attempt.access.run_id);
+        self.attempts.lock().await.remove(&attempt.access.run_id);
         attempt.done.send_replace(true);
     }
 
@@ -742,7 +752,7 @@ impl WorkflowService {
         let access = attempt.access.clone();
         if let Err(error) = self
             .operations
-            .finalize(move |tx| -> store::WriteResult<()> {
+            .record_proof(move |tx| -> store::WriteResult<()> {
                 store::begin_worker_cleanup(
                     tx,
                     &access,

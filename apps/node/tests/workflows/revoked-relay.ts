@@ -4,9 +4,13 @@ import { defineWorkflow } from "@cooplet/workflow";
 
 // Observe the real pending response before the test releases the Hub upload.
 const request = globalThis.fetch;
+let replayAsk: (() => Promise<Response>) | undefined;
 globalThis.fetch = async (...args) => {
   const response = await request(...args);
   const [url, options] = args;
+  if (typeof url === "string" && url.endsWith("/ask") && options?.method === "POST") {
+    replayAsk = () => request(...args);
+  }
   if (
     typeof url === "string" &&
     url.endsWith("/posts") &&
@@ -54,6 +58,19 @@ defineWorkflow({
         mime_type: "application/octet-stream",
       }),
     );
-    return { thread_id, rejection, local_size_bytes: local.size_bytes };
+    const ask_replay = await ctx.step("revoked-ask", async (step) => {
+      try {
+        await step.ask({ prompt: "Can this workflow continue?", mode: "text" });
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "forbidden") || !replayAsk) {
+          throw error;
+        }
+        const replay = await replayAsk();
+        if ((await replay.json()).code !== "forbidden") throw new Error("Unexpected ask receipt");
+        return replay.status;
+      }
+      throw new Error("The revoked principal asked a question");
+    });
+    return { thread_id, rejection, local_size_bytes: local.size_bytes, ask_replay };
   },
 });

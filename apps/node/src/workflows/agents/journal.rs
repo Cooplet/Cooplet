@@ -203,7 +203,7 @@ pub(crate) async fn on_turn_completed(ops: &OperationBook, event: TurnCompletion
     });
     let wake = operation_id.clone();
     let recorded = ops
-        .finalize(move |tx| {
+        .record_proof(move |tx| {
             let Some((run_id, kind)) = tx
                 .query_row(
                     "SELECT o.actor_id, o.kind FROM operations o
@@ -222,7 +222,7 @@ pub(crate) async fn on_turn_completed(ops: &OperationBook, event: TurnCompletion
                 )
                 .optional()?
             else {
-                return Ok(WriteOutcome::new(false));
+                return Ok(WriteOutcome::new(()));
             };
             let run_id = RunId::parse(&run_id).map_err(NodeError::from)?;
             let (value, error) = if let Some(result) = &result
@@ -253,12 +253,13 @@ pub(crate) async fn on_turn_completed(ops: &OperationBook, event: TurnCompletion
                 error.as_deref(),
                 now_ms().map_err(NodeError::from)?,
             )?;
-            Ok(WriteOutcome::with_events(true, notices))
+            Ok(WriteOutcome::with_events((), notices))
         })
         .await;
     match recorded {
-        Ok(true) => ops.notify_workflow_completion(wake),
-        Ok(false) => {}
+        // The CAS may have been applied by an earlier unacknowledged commit.
+        // A hint wakes the waiter to read the authoritative receipt in either case.
+        Ok(_) => ops.notify_workflow_completion(wake),
         Err(error) => tracing::warn!(%error, "Could not persist a workflow turn completion"),
     }
 }
@@ -532,7 +533,39 @@ mod tests {
         };
         on_turn_completed(&book, event(2)).await;
         assert!(!book.workflow_turn_is_settled(&op.id).await?);
-        on_turn_completed(&book, event(3)).await;
+        // Keep the sole writer and its queue occupied beyond the HTTP finalization window.
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, waiting) = std::sync::mpsc::channel();
+        let db = node.engine.db().clone();
+        let held = tokio::spawn(async move {
+            db.write_sqlite(move |_| {
+                let _ = started.send(());
+                let _ = waiting.recv();
+                Ok(WriteOutcome::new(()))
+            })
+            .await
+        });
+        ready.await?;
+        use futures_util::FutureExt;
+        while node
+            .engine
+            .db()
+            .write_sqlite(|_| Ok(WriteOutcome::new(())))
+            .now_or_never()
+            .is_none()
+        {}
+        {
+            let completion = on_turn_completed(&book, event(3));
+            tokio::pin!(completion);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(250), &mut completion)
+                    .await
+                    .is_err()
+            );
+            release.send(())?;
+            held.await??;
+            completion.await;
+        }
         assert!(book.workflow_turn_is_settled(&op.id).await?);
         assert!(matches!(
             book.lookup_state(&op).await?,

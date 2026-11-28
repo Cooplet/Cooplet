@@ -47,7 +47,7 @@ it('uses Rust wire fixtures as ordinary JSON values in checkpoints', async () =>
   const seen = mockNode((request) => {
     const path = request.url.pathname;
     if (path.endsWith('/steps')) {
-      return empty();
+      return request.method === 'GET' ? Response.json({ items: [] }) : empty();
     }
     if (path === '/v1/agents/run-once') {
       switch (turnCount++) {

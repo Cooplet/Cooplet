@@ -154,7 +154,11 @@ fn insert_event(
         "UPDATE node_meta SET events_head_seq = ?1 WHERE id = 1",
         [seq],
     )?;
-    Ok(EventNotice { seq, kind })
+    Ok(EventNotice {
+        seq,
+        kind,
+        aggregate_id: aggregate_id.into(),
+    })
 }
 
 fn check_event_frame(event: &EventEnvelope) -> rusqlite::Result<()> {

@@ -6518,6 +6518,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "description": "Read one checkpoint by its exact key. Mutually exclusive with after.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {

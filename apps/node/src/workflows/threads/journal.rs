@@ -17,6 +17,7 @@ use crate::{
     now_ms,
     operations::{Operation, OperationGuard, ReceiptLookup},
     workflows::{
+        hub_problem,
         lifecycle::{WorkflowAttemptFence, interrupt_in_tx},
         publish_operation_finished,
     },
@@ -58,20 +59,6 @@ impl From<NodeError> for EffectError {
 }
 
 pub(super) type EffectResult = std::result::Result<Value, EffectError>;
-
-/// HTTP 401 on a scoped Node route signals rejection of the local run token.
-/// Hub authorization is independent and cannot invalidate that token.
-pub(super) fn hub_problem(error: NodeError) -> NodeError {
-    if error.0.status == ErrorCode::Unauthorized.status() {
-        NodeError::new(
-            ErrorCode::Forbidden,
-            "The Hub rejected the workflow authorization",
-        )
-        .with_extension("reason", "hub_authorization_rejected")
-    } else {
-        error
-    }
-}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Dispatch {

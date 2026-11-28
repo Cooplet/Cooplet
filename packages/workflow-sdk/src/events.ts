@@ -1,7 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { isRecord, WorkflowError } from './json.js';
-import { apiProblem, ConnectionError, segment, type WorkflowTransport } from './transport.js';
+import {
+  apiProblem,
+  ConnectionError,
+  segment,
+  uncertainRead,
+  type WorkflowTransport,
+} from './transport.js';
 
 type PendingOperation = {
   readonly waiters: Array<{ resolve(value: unknown): void; reject(error: unknown): void }>;
@@ -227,17 +233,6 @@ export class OperationEvents {
     this.#pending.clear();
     this.#stream?.abort();
   }
-}
-
-function uncertainRead(error: unknown): unknown {
-  // An HTTP failure to read a receipt cannot establish the outcome of an admitted effect.
-  if (error instanceof WorkflowError && !error.interruption) {
-    return new WorkflowError(error.code, error.message, {
-      ...(error.status !== undefined ? { status: error.status } : {}),
-      interruption: true,
-    });
-  }
-  return error;
 }
 
 function protocolError(message: string): WorkflowError {

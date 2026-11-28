@@ -17,6 +17,7 @@ use crate::{
 };
 
 use super::{Decision, Pending, Phase, Route, WatchLease, expired, finish, pending};
+use crate::workflows::hub_problem;
 
 const FIRST_TRANSPORT_RETRY: Duration = Duration::from_millis(50);
 const MAX_TRANSPORT_RETRY: Duration = Duration::from_secs(3);
@@ -103,16 +104,21 @@ async fn watch_local(
                     return Ok(());
                 }
             }
-            _ = wait_for_operation_event(&mut events) => {}
+            _ = wait_for_operation_event(&mut events, &access.run_id) => {}
         }
     }
     Ok(())
 }
 
-async fn wait_for_operation_event(events: &mut broadcast::Receiver<cooplet_storage::EventNotice>) {
+async fn wait_for_operation_event(
+    events: &mut broadcast::Receiver<cooplet_storage::EventNotice>,
+    run: &cooplet_protocol::RunId,
+) {
     loop {
         match events.recv().await {
-            Ok(event) if event.kind != EventKind::WorkflowOperationFinished => {}
+            Ok(event)
+                if event.kind != EventKind::WorkflowOperationFinished
+                    || event.aggregate_id.as_ref() != run.as_str() => {}
             _ => return,
         }
     }
@@ -202,7 +208,7 @@ async fn advance_hub(
     let caller = match state.bridge.workflow_caller(&access.run_id).await {
         Ok(caller) => caller,
         Err(error) if retryable_transport(error.code()) => return Ok(Progress::Retry),
-        Err(error) => return Ok(Progress::Done(Decision::Failed(error.0))),
+        Err(error) => return Ok(Progress::Done(Decision::Failed(hub_problem(error).0))),
     };
     if current.phase == Phase::Accepted {
         let admission = state.workflows.admission(access).await?;
@@ -241,7 +247,9 @@ async fn advance_hub(
                     }
                     SendRejection::Probe => {}
                     SendRejection::Terminal => {
-                        return Ok(Progress::Done(Decision::Failed(Box::new(problem))));
+                        return Ok(Progress::Done(Decision::Failed(
+                            hub_problem(NodeError(Box::new(problem))).0,
+                        )));
                     }
                 },
                 _ => {}
@@ -251,7 +259,7 @@ async fn advance_hub(
                 return Ok(Progress::Retry);
             }
             Err(error) if error.code() == ErrorCode::DeliveryUnknown => {}
-            Err(error) => return Ok(Progress::Done(Decision::Failed(error.0))),
+            Err(error) => return Ok(Progress::Done(Decision::Failed(hub_problem(error).0))),
         }
     }
     inspect_hub(state, access, operation, caller, current.message_id).await
@@ -287,13 +295,13 @@ async fn inspect_hub(
                 {
                     Ok(Progress::Retry)
                 } else {
-                    Ok(Progress::Done(Decision::Failed(error.0)))
+                    Ok(Progress::Done(Decision::Failed(hub_problem(error).0)))
                 };
             }
             _ => return Ok(Progress::Done(Decision::Unknown)),
         },
         Err(error) if retryable_transport(error.code()) => return Ok(Progress::Retry),
-        Err(error) => return Ok(Progress::Done(Decision::Failed(error.0))),
+        Err(error) => return Ok(Progress::Done(Decision::Failed(hub_problem(error).0))),
     };
     Ok(match decision {
         WorkflowQuestionDecision::Pending {

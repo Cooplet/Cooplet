@@ -4,7 +4,7 @@ use axum::{
     Json,
     response::{IntoResponse, Response},
 };
-use cooplet_protocol::{AggregateType, EventKind, OperationId, RunId};
+use cooplet_protocol::{AggregateType, ErrorCode, EventKind, OperationId, RunId};
 use cooplet_storage::EventNotice;
 use http::StatusCode;
 use rusqlite::Transaction;
@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::json;
 use utoipa::ToSchema;
 
-use crate::storage::append_event;
+use crate::{error::NodeError, storage::append_event};
 
 pub(crate) mod agents;
 pub(crate) mod ask;
@@ -54,4 +54,18 @@ pub(crate) fn publish_operation_finished(
         Some(run_id.as_str()),
         json!({ "operation_id": operation_id }),
     )
+}
+
+/// HTTP 401 on a scoped Node route signals rejection of the local run token.
+/// Hub authorization is independent and cannot invalidate that token.
+pub(crate) fn hub_problem(error: NodeError) -> NodeError {
+    if error.0.status == ErrorCode::Unauthorized.status() {
+        NodeError::new(
+            ErrorCode::Forbidden,
+            "The Hub rejected the workflow authorization",
+        )
+        .with_extension("reason", "hub_authorization_rejected")
+    } else {
+        error
+    }
 }

@@ -104,6 +104,7 @@ pub(super) async fn run_existing_agent(
                     participant.clone(),
                     &admission,
                     input.output_schema.is_some(),
+                    state.workflows.active_fence(&access).await?,
                 )
                 .await;
             if let Err(error) = reopened
@@ -168,6 +169,7 @@ pub(super) async fn run_existing_agent(
                     participant.clone(),
                     &admission,
                     input.output_schema.is_some(),
+                    state.workflows.active_fence(&access).await?,
                 )
                 .await?;
         }

@@ -23,6 +23,8 @@ const MAX_PAGE_OVERHEAD: usize = 192;
 pub(crate) struct StepQuery {
     /// Exclusive step key from the previous page.
     after: Option<String>,
+    /// Read one checkpoint by its exact key. Mutually exclusive with after.
+    key: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -67,8 +69,11 @@ pub(crate) async fn read_steps(
     Path(run_id): Path<RunId>,
     Query(query): Query<StepQuery>,
 ) -> Result<ResponseJson<StepPage>> {
-    if let Some(after) = &query.after {
-        require_step_key(after)?;
+    if query.key.is_some() && query.after.is_some() {
+        return Err(super::invalid_request("Choose either key or after"));
+    }
+    if let Some(key) = query.key.as_ref().or(query.after.as_ref()) {
+        require_step_key(key)?;
     }
 
     let page = read_run(&state, &caller, run_id, move |conn, run_id| {
@@ -80,13 +85,17 @@ pub(crate) async fn read_steps(
         if !exists {
             return Err(run_not_found());
         }
-        let mut stmt = conn.prepare_cached(
+        let sql = if query.key.is_some() {
             "SELECT step_key, status, result_json, created_at_ms FROM workflow_steps
-             WHERE run_id = ?1 AND step_key > ?2 ORDER BY step_key LIMIT ?3",
-        )?;
+             WHERE run_id = ?1 AND step_key = ?2 LIMIT ?3"
+        } else {
+            "SELECT step_key, status, result_json, created_at_ms FROM workflow_steps
+             WHERE run_id = ?1 AND step_key > ?2 ORDER BY step_key LIMIT ?3"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
         let mut rows = stmt.query(params![
             run_id.as_str(),
-            query.after.as_deref().unwrap_or_default(),
+            query.key.or(query.after).as_deref().unwrap_or_default(),
             (MAX_PAGE_ITEMS + 1) as u32,
         ])?;
         let mut page = StepPage {

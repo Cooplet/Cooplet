@@ -23,6 +23,17 @@ export function apiProblem(body: unknown, status?: number): WorkflowError {
   });
 }
 
+export function uncertainRead(error: unknown): unknown {
+  // A failed read cannot establish the durable outcome of a step or effect.
+  if (error instanceof WorkflowError && !error.interruption) {
+    return new WorkflowError(error.code, error.message, {
+      ...(error.status !== undefined ? { status: error.status } : {}),
+      interruption: true,
+    });
+  }
+  return error;
+}
+
 export function segment(value: string): string {
   if (value === '' || value === '.' || value === '..') {
     throw new WorkflowError('invalid_request', 'Invalid resource identifier');

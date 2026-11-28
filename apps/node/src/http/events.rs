@@ -397,7 +397,7 @@ fn snapshot(
         (Some(run), _) => {
             query = tx.prepare_cached(
                 "SELECT seq,event_id,kind,aggregate_type,aggregate_id,actor_id,payload_json,created_at_ms
-                 FROM events WHERE aggregate_type = 'workflow_run' AND aggregate_id = ?3
+                 FROM events INDEXED BY idx_events_aggregate_seq WHERE aggregate_type = 'workflow_run' AND aggregate_id = ?3
                    AND kind = 'workflow.operation_finished'
                    AND seq > ?1 AND seq <= ?2 ORDER BY seq LIMIT ?4",
             )?;
@@ -510,7 +510,11 @@ impl StreamState {
         }
         if !self.catch_up
             && notice.seq == self.cursor + 1
-            && !matches_kinds(self.kinds.as_deref(), notice.kind)
+            && (!matches_kinds(self.kinds.as_deref(), notice.kind)
+                || self
+                    .workflow
+                    .as_ref()
+                    .is_some_and(|scope| scope.run_id.as_str() != notice.aggregate_id.as_ref()))
         {
             self.cursor = notice.seq;
             return;

@@ -271,6 +271,7 @@ fn event(seq: u64) -> EventNotice {
     EventNotice {
         seq,
         kind: EventKind::NodeStatus,
+        aggregate_id: "fixture".into(),
     }
 }
 
@@ -322,6 +323,7 @@ async fn accepted_write_survives_cancellation_and_broadcast_waits_for_commit() -
         EventNotice {
             seq: 1,
             kind: EventKind::NodeStatus,
+            aggregate_id: "fixture".into(),
         }
     );
     let rows = engine

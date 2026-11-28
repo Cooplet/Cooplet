@@ -434,23 +434,30 @@ async fn workflow_cancel_and_daemon_stop_reap_workers_and_agents() -> Test {
     let Some(runtime) = required_runtime().await? else {
         return Ok(());
     };
-    for with_sigterm in [false, true] {
+    for (with_sigterm, mode) in [
+        (false, "workflow-hold"),
+        (true, "workflow-hold"),
+        (false, "workflow-hold-open"),
+    ] {
         let fixture = Fixture::new()?;
-        let (mut daemon, client) = start_fixture(
-            &fixture,
-            &runtime,
-            "workflow-hold",
-            include_str!("cancel.ts"),
-        )
-        .await?;
+        let (mut daemon, client) =
+            start_fixture(&fixture, &runtime, mode, include_str!("cancel.ts")).await?;
         let id = start_run(&fixture).await?;
-        let marker: Value = serde_json::from_str(&marker(&fixture, "active-worker").await?)?;
-        let child = u32::try_from(marker["child"].as_u64().ok_or("Missing descendant PID")?)?;
-        let token = marker["tokenFile"]
+        let worker_info: Value = serde_json::from_str(&marker(&fixture, "active-worker").await?)?;
+        let child = u32::try_from(
+            worker_info["child"]
+                .as_u64()
+                .ok_or("Missing descendant PID")?,
+        )?;
+        let token = worker_info["tokenFile"]
             .as_str()
             .ok_or("Missing workflow token path")?;
         let worker = worker_group(&fixture, &id)?;
-        let agent = native_turn_pid(&fixture).await?;
+        let agent = if mode == "workflow-hold-open" {
+            marker(&fixture, "opening-agent").await?.parse()?
+        } else {
+            native_turn_pid(&fixture).await?
+        };
         assert!([worker, child, agent].into_iter().all(process_alive));
         assert!(Path::new(token).is_file());
         if with_sigterm {

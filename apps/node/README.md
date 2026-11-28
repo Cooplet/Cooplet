@@ -333,6 +333,7 @@ cooplet workflow run hello --params '{}'
 
 If the project already uses TypeScript, check the workflow with
 `tsc --noEmit -p .cooplet/tsconfig.json` using TypeScript 5.8 or later.
+The generated configuration checks both `.ts` and `.mts` workflow files.
 Use `import type` for type-only imports. Use the actual file extension in
 relative imports, such as `./helper.ts` for a TypeScript source file. The
 runtime resolves the literal path. TypeScript can type-check a `.js` specifier
@@ -355,8 +356,8 @@ cooplet workflow resume "$run_id"
 
 Only interrupted runs with verified process cleanup can resume. Cancel stops
 the worker and its managed ephemeral agents. Resume keeps the original input
-and run ID, returns completed step values from SQLite, and re-enters
-unfinished callbacks. Within a callback, keep step keys and the order of SDK
+and run ID. As it reaches each step, it looks up the saved value by key in
+SQLite and re-enters the callback if the step was unfinished. Within a callback, keep step keys and the order of SDK
 effects stable. A recorded agent result is reused even if the worker stopped
 before the step was saved. When Cooplet cannot establish whether it submitted
 or completed an effect, it reports `delivery_unknown` and does not repeat it.

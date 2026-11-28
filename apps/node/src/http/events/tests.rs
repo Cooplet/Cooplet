@@ -428,14 +428,39 @@ async fn stream_advances_cursor_across_non_matching_notices_before_reading_match
         stream.handle_notice(EventNotice {
             seq,
             kind: EventKind::BlobStored,
+            aggregate_id: "fixture".into(),
         });
         assert_eq!(stream.cursor, seq);
         assert!(!stream.catch_up);
     }
+    let run = RunId::generate()?;
+    stream.workflow = Some(WorkflowStream {
+        run_id: run.clone(),
+        closing: watch::channel(false).1,
+    });
+    stream.kinds = Some(vec![EventKind::WorkflowOperationFinished]);
+    stream.handle_notice(EventNotice {
+        seq: 4,
+        kind: EventKind::WorkflowOperationFinished,
+        aggregate_id: RunId::generate()?.as_str().into(),
+    });
+    assert_eq!(stream.cursor, 4);
+    assert!(!stream.catch_up);
+    stream.handle_notice(EventNotice {
+        seq: 5,
+        kind: EventKind::WorkflowOperationFinished,
+        aggregate_id: run.as_str().into(),
+    });
+    assert!(stream.catch_up);
+    stream.workflow = None;
+    stream.kinds = Some(vec![EventKind::MessageCreated]);
+    stream.catch_up = false;
+    stream.cursor = 3;
     // Stale notices are ignored.
     stream.handle_notice(EventNotice {
         seq: 2,
         kind: EventKind::MessageCreated,
+        aggregate_id: "fixture".into(),
     });
     assert_eq!(stream.cursor, 3);
     assert!(!stream.catch_up);
@@ -478,6 +503,7 @@ async fn stream_advances_cursor_across_non_matching_notices_before_reading_match
     stream.handle_notice(EventNotice {
         seq: 5,
         kind: EventKind::BlobStored,
+        aggregate_id: "fixture".into(),
     });
     assert_eq!(stream.cursor, 3);
     assert!(stream.catch_up);

@@ -29,7 +29,7 @@ use crate::{
     http::{Caller, Json, NodeState, Path, Query, blobs, required_key},
 };
 
-use super::{PendingOperation, pending_operation};
+use super::{PendingOperation, hub_problem, pending_operation};
 use journal::{Dispatch, JournalEntry, complete, confirm, reserve, rpc};
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -448,9 +448,9 @@ async fn send_attachment(
     let caller = match state.bridge.workflow_blob_caller(&access.run_id).await {
         Ok(caller) => caller,
         Err(error) if admission.is_expired() => return Err(journal::EffectError::Stale(error)),
-        Err(error) => return Err(journal::hub_problem(error).into()),
+        Err(error) => return Err(hub_problem(error).into()),
     };
-    let connection = state.bridge.connection().map_err(journal::hub_problem)?;
+    let connection = state.bridge.connection().map_err(hub_problem)?;
     let dispatch = Dispatch::for_blob(local)?;
     journal::begin_dispatch(state, access, operation, &dispatch).await?;
     if admission.is_expired() {
@@ -489,9 +489,9 @@ async fn send_attachment(
                 ErrorCode::DeliveryUnknown | ErrorCode::OperationInProgress
             ) =>
         {
-            Err(journal::EffectError::Failed(journal::hub_problem(
-                NodeError(problem),
-            )))
+            Err(journal::EffectError::Failed(hub_problem(NodeError(
+                problem,
+            ))))
         }
         _ => confirm(state, access, admission, operation, &dispatch).await,
     }

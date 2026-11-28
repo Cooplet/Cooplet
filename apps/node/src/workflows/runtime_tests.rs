@@ -68,6 +68,7 @@ fn init_updates_owned_config_but_preserves_manual_jsonc() -> TestResult {
     let first = init::initialize(&workspace, &a)?;
     let config_a = fs::read_to_string(&first.tsconfig)?;
     assert!(config_a.contains("state A"));
+    assert!(config_a.contains("workflows/**/*.mts"));
     assert_eq!(
         &fs::read_to_string(&first.package)?,
         "{\n  \"type\": \"module\"\n}\n"

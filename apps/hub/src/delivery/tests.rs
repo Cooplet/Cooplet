@@ -1266,6 +1266,35 @@ async fn workflow_question_answer_is_authoritative_without_a_command_slot() -> T
     assert_eq!(bridge.shared.reserves.load(Ordering::SeqCst), 0);
     assert_eq!(bridge.shared.submits.load(Ordering::SeqCst), 0);
 
+    // A verified idempotent replay must wake the waiting Node if the first hint was lost.
+    let mut input: MessageRequest =
+        serde_json::from_value(answer_for(&node_id, &system, &body.message_id))?;
+    input.normalize()?;
+    let action = Action::Message {
+        message_id: MessageId::generate()?,
+        sender: fixture
+            .admin
+            .participant_id()
+            .ok_or("Missing sender")?
+            .clone(),
+        sender_kind: fixture.admin.author_kind().ok_or("Missing author kind")?,
+        sender_name: fixture.admin.display_name().to_owned(),
+        input: Box::new(input),
+    };
+    let kind = action.kind()?;
+    let replay = Arc::new(Request {
+        id: OperationId::generate()?,
+        key: "answer-workflow-question".into(),
+        fingerprint: action.fingerprint(kind)?,
+        kind,
+        action,
+        caller: fixture.admin.clone(),
+    });
+    assert!(matches!(
+        probe(&fixture.state, replay).await?,
+        Probe::Replay(_, Some(hint)) if hint.node_id == node_id && hint.question_id == body.message_id
+    ));
+
     clock.store(timestamp + 11, Ordering::SeqCst);
     let known = workflow_questions::status(
         &fixture.state,

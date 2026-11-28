@@ -616,7 +616,7 @@ fn check_node_access(caller: &AuthenticatedCaller, nodes: &[NodeId]) -> Result<(
 }
 
 enum Probe {
-    Replay(Success),
+    Replay(Success, Option<workflow_questions::AnswerHint>),
     New(Target),
 }
 
@@ -664,10 +664,22 @@ async fn execute_inner(
         caller: caller.clone(),
     });
     let target = match probe(state, request.clone()).await? {
-        Probe::Replay(reply) => return Ok(reply),
+        Probe::Replay(reply, hint) => {
+            if let Some(hint) = hint {
+                hint.notify(state);
+            }
+            return Ok(reply);
+        }
         Probe::New(target) => target,
     };
 
+    let answer_hint = target
+        .workflow_answer_node
+        .zip(request.in_reply_to().cloned())
+        .map(|(node_id, question_id)| workflow_questions::AnswerHint {
+            node_id,
+            question_id,
+        });
     let reservation = match target.notify {
         Some(node) => match state.bridge.reserve(&node) {
             Ok(permit) => Some(Reservation { node, permit }),
@@ -687,7 +699,14 @@ async fn execute_inner(
     let (sender, response) = oneshot::channel();
     state.background.spawn(async move {
         let mut client = ClientReply(Some(sender));
-        let result = deliver_owned(&state_for_task, request, reservation, &mut client).await;
+        let result = deliver_owned(
+            &state_for_task,
+            request,
+            reservation,
+            answer_hint,
+            &mut client,
+        )
+        .await;
         client.send(result);
     })?;
     response.await.map_err(HubError::internal)?
@@ -715,7 +734,21 @@ async fn probe(state: &AppState, request: Arc<Request>) -> Result<Probe, HubErro
         &caller,
         state.wall_clock.clone(),
         move |tx, _, now| match journal::replay(tx, &request)? {
-            Some(reply) => Ok(Probe::Replay(reply)),
+            Some(reply) => {
+                let hint = if let (Some(node), Some(question)) =
+                    (request.action.target_node(), request.in_reply_to())
+                    && request.is_answer()
+                    && workflow_questions::is_workflow_question(tx, question)?
+                {
+                    Some(workflow_questions::AnswerHint {
+                        node_id: node.clone(),
+                        question_id: question.clone(),
+                    })
+                } else {
+                    None
+                };
+                Ok(Probe::Replay(reply, hint))
+            }
             None => request.preflight(tx, now).map(Probe::New),
         },
     )
@@ -764,6 +797,7 @@ async fn deliver_owned(
     state: &AppState,
     request: Arc<Request>,
     reservation: Option<Reservation>,
+    answer_hint: Option<workflow_questions::AnswerHint>,
     client: &mut ClientReply,
 ) -> Result<Success, HubError> {
     if state.shutdown.has_changed().unwrap_or(true) {
@@ -796,14 +830,12 @@ async fn deliver_owned(
         )) => {
             // A failed acknowledgement cannot authorize the first bridge send.
             drop(reservation);
-            let result = recover_acceptance(state, request.clone(), client).await;
-            if result.is_ok()
-                && request.is_answer()
-                && let Some(question) = request.in_reply_to()
-            {
-                workflow_questions::notify_recovered_answer(state, question.clone()).await;
+            // The verified recipient can re-read the authoritative answer even if
+            // this commit rolled back or the following receipt read also fails.
+            if let Some(hint) = answer_hint {
+                hint.notify(state);
             }
-            result
+            recover_acceptance(state, request, client).await
         }
         Err(error) => Err(error.into()),
     }

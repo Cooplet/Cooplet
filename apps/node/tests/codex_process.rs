@@ -652,6 +652,10 @@ async fn app_server_fixture() -> Test {
                     &json!({"method":req["method"], "params":req["params"],
                     "mcpArgs":args, "socket":socket, "pid":std::process::id()}),
                 )?;
+                if mode == "workflow-hold-open" {
+                    fs::write(cwd.join("opening-agent"), std::process::id().to_string())?;
+                    continue;
+                }
                 thread(&cwd, saved, native_thread)
             }
             Some("mcpServerStatus/list") if mode == "mcp-not-ready" => {
