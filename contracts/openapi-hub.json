@@ -418,6 +418,7 @@
           "workflow.run_finished",
           "workflow.step_started",
           "workflow.step_completed",
+          "workflow.operation_finished",
           "workflow.log"
         ],
         "type": "string"

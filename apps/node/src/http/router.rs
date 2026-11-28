@@ -12,14 +12,17 @@ use http::{
     header::{CACHE_CONTROL, CONTENT_LENGTH, TRANSFER_ENCODING, X_CONTENT_TYPE_OPTIONS},
 };
 
-use crate::error::{NodeError, Result};
+use crate::{
+    error::{NodeError, Result},
+    workflows::{RESULT_BODY_LIMIT, agents, ask, threads as workflow_threads},
+};
 
 use super::{
     NodeState, blobs, bridge, events,
     extract::{BodyLimit, buffer},
     problem::{invalid_request, payload_too_large},
     routes::*,
-    threads,
+    threads, workflows,
 };
 
 const CONTROL_BODY_LIMIT: usize = 64 * 1024;
@@ -36,6 +39,35 @@ pub fn router(state: NodeState) -> Router {
         .route("/v1/bridge/enroll", post(bridge::enroll))
         .layer(DefaultBodyLimit::max(ENROLL_BODY_LIMIT))
         .layer(Extension(BodyLimit(ENROLL_BODY_LIMIT)));
+    let workflow_results = Router::new()
+        .route(
+            "/v1/workflows/runs/{run_id}/steps",
+            get(workflows::steps::read_steps).post(workflows::steps::write_step),
+        )
+        .route(
+            "/v1/workflows/runs/{run_id}/finish",
+            post(workflows::finish),
+        )
+        .layer(middleware::from_fn_with_state(state.clone(), bound_get))
+        .layer(DefaultBodyLimit::max(RESULT_BODY_LIMIT))
+        .layer(Extension(BodyLimit(RESULT_BODY_LIMIT)));
+    let workflow_agents = Router::new()
+        .route("/v1/agents/run-once", post(agents::run_once))
+        .route("/v1/workflows/runs/{run_id}/agents", post(agents::spawn))
+        .route(
+            "/v1/workflows/runs/{run_id}/agents/{participant_id}/run",
+            post(agents::run),
+        )
+        .route(
+            "/v1/workflows/runs/{run_id}/agents/{participant_id}/send",
+            post(agents::send),
+        )
+        .route(
+            "/v1/workflows/runs/{run_id}/agents/{participant_id}/stop",
+            post(agents::stop),
+        )
+        .layer(DefaultBodyLimit::max(MESSAGE_BODY_LIMIT))
+        .layer(Extension(BodyLimit(MESSAGE_BODY_LIMIT)));
     let threads = Router::new()
         .route("/v1/threads", get(threads::list).post(threads::create))
         .route("/v1/threads/{id}", get(threads::get))
@@ -74,6 +106,38 @@ pub fn router(state: NodeState) -> Router {
         .route("/v1/events/stream", get(events::stream))
         .route("/v1/blobs/{id}", get(blobs::get))
         .route("/v1/node/stop", post(stop_node))
+        .route("/v1/workflows/runs", post(workflows::start))
+        .route("/v1/workflows/runs/{run_id}", get(workflows::get))
+        .route(
+            "/v1/workflows/runs/{run_id}/cancel",
+            post(workflows::cancel),
+        )
+        .route(
+            "/v1/workflows/runs/{run_id}/resume",
+            post(workflows::resume),
+        )
+        .route("/v1/workflows/runs/{run_id}/logs", post(workflows::log))
+        .route(
+            "/v1/workflows/runs/{run_id}/events/stream",
+            get(events::workflow_stream),
+        )
+        .route(
+            "/v1/workflows/runs/{run_id}/operations/{operation_id}",
+            get(workflows::operation),
+        )
+        .route("/v1/workflows/runs/{run_id}/ask", post(ask::post))
+        .route(
+            "/v1/workflows/runs/{run_id}/threads",
+            post(workflow_threads::create),
+        )
+        .route(
+            "/v1/workflows/runs/{run_id}/threads/{id}/posts",
+            get(workflow_threads::read).post(workflow_threads::post),
+        )
+        .route(
+            "/v1/workflows/runs/{run_id}/threads/{id}/pins/{pin_key}",
+            axum::routing::put(workflow_threads::pin),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), bound_get))
         .layer(DefaultBodyLimit::max(CONTROL_BODY_LIMIT))
         .layer(Extension(BodyLimit(CONTROL_BODY_LIMIT)))
@@ -86,6 +150,8 @@ pub fn router(state: NodeState) -> Router {
         .merge(enrollment)
         .merge(threads)
         .merge(blobs)
+        .merge(workflow_results)
+        .merge(workflow_agents)
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(no_store))

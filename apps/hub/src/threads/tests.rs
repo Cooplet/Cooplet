@@ -11,10 +11,11 @@ use std::{
 use cooplet_platform::PrivateFs;
 use cooplet_protocol::{
     ErrorCode, EventId, EventKind, MAX_THREAD_INITIAL_MEMBERS, QuestionMode, QuestionPayload,
-    ServicePrincipalId, ThreadCreateRequest, ThreadListQuery, ThreadMemberJoinRequest,
+    RunId, ServicePrincipalId, ThreadCreateRequest, ThreadListQuery, ThreadMemberJoinRequest,
     ThreadMemberLeaveRequest, ThreadMemberResumeRequest, ThreadMemberState, ThreadPinDeleteQuery,
     ThreadPinSetRequest, ThreadPostRequest, ThreadReadQuery, ThreadRole, ThreadStatus,
     ThreadWaitPolicy, ThreadWaitRequest, ThreadWaitResponse, ThreadWakePolicy, TokenId,
+    WorkflowBlobCaller, WorkflowParticipantWire, canonical_sha256,
 };
 use cooplet_storage::{DEFAULT_MAX_BLOB_BYTES, StorageEngine, WriteOutcome};
 use rusqlite::params;
@@ -96,12 +97,22 @@ impl Fixture {
     }
 
     async fn service(&self, username: &str, scopes_json: &str) -> TestResult<AuthenticatedCaller> {
+        self.service_with_nodes(username, scopes_json, None).await
+    }
+
+    async fn service_with_nodes(
+        &self,
+        username: &str,
+        scopes_json: &str,
+        nodes: Option<&[NodeId]>,
+    ) -> TestResult<AuthenticatedCaller> {
         let principal = ServicePrincipalId::generate()?;
         let token_id = TokenId::generate()?;
         let minted = mint_service(&self.state.master, &principal)?;
         let verifier = minted.verifier;
         let name = username.to_owned();
         let scopes = scopes_json.to_owned();
+        let nodes = nodes.map(serde_json::to_string).transpose()?;
         let now = crate::now_ms();
         self.state
             .db
@@ -109,18 +120,19 @@ impl Fixture {
                 tx.execute(
                     "INSERT INTO principals (principal_id, kind, username, display_name, scopes_json,
                         allowed_nodes_json, created_at_ms, updated_at_ms)
-                     VALUES (?1, 'service', ?2, ?2, ?3, NULL, ?4, ?4)",
-                    params![principal.as_str(), name, scopes, now],
+                     VALUES (?1, 'service', ?2, ?2, ?3, ?4, ?5, ?5)",
+                    params![principal.as_str(), name, scopes, nodes, now],
                 )?;
                 tx.execute(
                     "INSERT INTO auth_tokens (token_id, principal_id, token_kind, verifier_hmac,
-                        scopes_json, expires_at_ms, created_at_ms)
-                     VALUES (?1, ?2, 'service_token', ?3, ?4, ?5, ?6)",
+                        scopes_json, allowed_nodes_json, expires_at_ms, created_at_ms)
+                     VALUES (?1, ?2, 'service_token', ?3, ?4, ?5, ?6, ?7)",
                     params![
                         token_id.as_str(),
                         principal.as_str(),
                         verifier,
                         scopes,
+                        nodes,
                         i64::MAX,
                         now
                     ],
@@ -163,6 +175,225 @@ impl Fixture {
         engine.shutdown().await?;
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn workflow_thread_keeps_permanent_owner_and_only_replays_its_own_receipts() -> TestResult {
+    let fixture = Fixture::new().await?;
+    let node_id = NodeId::generate()?;
+    let run = RunId::generate()?;
+    let other = RunId::generate()?;
+    let principal = fixture
+        .service_with_nodes(
+            "board-owner",
+            r#"["read","collaborate"]"#,
+            Some(std::slice::from_ref(&node_id)),
+        )
+        .await?;
+    let outsider = fixture.service("outsider", r#"["read"]"#).await?;
+    let administrator = fixture.admin.actor_id().to_owned();
+    let seeded_node = node_id.clone();
+    let participants = [&run, &other]
+        .into_iter()
+        .map(|run| {
+            let evidence = WorkflowParticipantWire::System {
+                run_id: run.clone(),
+                generation: 1,
+                origin_fingerprint: None,
+            };
+            serde_json::to_string(&json!({ "workflow_participant": evidence }))
+                .map(|capabilities| (run.system_participant(), capabilities))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    fixture
+        .state
+        .db
+        .write_sqlite(move |tx| {
+            tx.execute(
+                "INSERT INTO nodes (node_id, display_name, owner_principal_id, credential_hmac,
+                 generation, session_epoch, status, enrolled_at_ms)
+             VALUES (?1, 'Worker', ?2, ?1, 1, 1, 'online', 1)",
+                params![seeded_node.as_str(), administrator],
+            )?;
+            for (id, capabilities) in participants {
+                tx.execute(
+                    "INSERT INTO node_participants (node_id, participant_id, kind, name, state,
+                     capabilities_json, synced_epoch, updated_at_ms)
+                 VALUES (?1, ?2, 'system', 'Workflow', 'idle', ?3, 1, 1)",
+                    params![seeded_node.as_str(), id.as_str(), capabilities],
+                )?;
+            }
+            Ok(WriteOutcome::new(()))
+        })
+        .await?;
+    let attest = |run_id: RunId| {
+        let state = fixture.state.clone();
+        let node_id = node_id.clone();
+        async move {
+            let header = WorkflowBlobCaller {
+                run_id,
+                attempt_generation: 1,
+                generation: 1,
+                session_epoch: 1,
+                origin: None,
+            };
+            let master = state.master.clone();
+            state
+                .reads
+                .read(move |db| {
+                    Ok(auth::attest_workflow_run(
+                        db, &node_id, &header, &master, BASE_NOW,
+                    ))
+                })
+                .await?
+        }
+    };
+    let caller = attest(run.clone()).await?;
+    let other_caller = attest(other).await?;
+    let request = || ThreadCreateRequest {
+        title: "Delivery board".into(),
+        topic: None,
+        creator_handle: None,
+        members: vec![ThreadMemberJoinRequest {
+            member_key: principal.actor_id().into(),
+            handle: None,
+            role: Some(ThreadRole::Observer),
+            wake_policy: None,
+            delivery_mode: None,
+        }],
+    };
+    let owner = |actor: &AuthenticatedCaller| {
+        Some(WorkflowThreadOwner::Launch {
+            local_member_key: Some(actor.actor_id().into()),
+        })
+    };
+    let denied = create_board(
+        &fixture.state,
+        &caller,
+        "workflow-create",
+        request(),
+        owner(&outsider),
+    )
+    .await
+    .err()
+    .ok_or("A read-only principal cannot own a thread")?;
+    assert_eq!(denied.problem().code, ErrorCode::NotFound);
+    let board = create_board(
+        &fixture.state,
+        &caller,
+        "workflow-create",
+        request(),
+        owner(&principal),
+    )
+    .await?;
+    assert_eq!(board.created_by_actor_id, caller.actor_id());
+    let replayed = create_board(
+        &fixture.state,
+        &caller,
+        "workflow-create",
+        request(),
+        owner(&principal),
+    )
+    .await?;
+    assert_eq!(replayed.thread_id, board.thread_id);
+
+    let id = board.thread_id.clone();
+    let post_body = post_req("Completed");
+    let digest = canonical_sha256(&(Some(&id), &post_body))?;
+    let saved = post(
+        &fixture.state,
+        &caller,
+        id.clone(),
+        "workflow-post",
+        post_body,
+    )
+    .await?;
+    let lookup_id = id.clone();
+    let (stored, principal, caller, other_caller) = fixture
+        .state
+        .reads
+        .read(move |db| {
+            let result = (|| {
+                Ok::<_, HubError>((
+                    members::member(db, &lookup_id, caller.actor_id())?
+                        .ok_or_else(store::not_found)?,
+                    members::member(db, &lookup_id, principal.actor_id())?
+                        .ok_or_else(store::not_found)?,
+                    workflow_receipt(
+                        db,
+                        &caller,
+                        "workflow-post",
+                        "thread.post",
+                        &digest,
+                        BASE_NOW,
+                    )?,
+                    workflow_receipt(
+                        db,
+                        &other_caller,
+                        "workflow-post",
+                        "thread.post",
+                        &digest,
+                        BASE_NOW,
+                    )?,
+                ))
+            })();
+            Ok((result, principal, caller, other_caller))
+        })
+        .await?;
+    let (system_member, owner_member, receipt, other_receipt) = stored?;
+    assert_eq!(system_member.wake_policy, ThreadWakePolicy::Muted);
+    assert_eq!(owner_member.role, ThreadRole::Owner);
+    assert!(
+        matches!(receipt, Some(WorkflowRpcReceipt::ThreadPost { body }) if body.post_id == saved.post_id)
+    );
+    assert!(other_receipt.is_none());
+    let denied = read(
+        &fixture.state,
+        &other_caller,
+        id.clone(),
+        ThreadReadQuery::default(),
+    )
+    .await
+    .err()
+    .ok_or("Another run cannot read a private thread")?;
+    assert_eq!(denied.problem().code, ErrorCode::NotFound);
+
+    let participant = run.system_participant();
+    fixture
+        .state
+        .db
+        .write_sqlite(move |tx| {
+            tx.execute(
+                "DELETE FROM node_participants WHERE node_id=?1 AND participant_id=?2",
+                params![node_id.as_str(), participant.as_str()],
+            )?;
+            Ok(WriteOutcome::new(()))
+        })
+        .await?;
+    assert!(
+        read(
+            &fixture.state,
+            &caller,
+            id.clone(),
+            ThreadReadQuery::default()
+        )
+        .await
+        .is_err()
+    );
+    let posts = read(
+        &fixture.state,
+        &principal,
+        id.clone(),
+        ThreadReadQuery::default(),
+    )
+    .await?
+    .posts;
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].author_kind, AuthorKind::Service);
+    let closed = close(&fixture.state, &principal, id, "workflow-close").await?;
+    assert_eq!(closed.status, ThreadStatus::Closed);
+
+    fixture.close().await
 }
 
 fn post_req(body: &str) -> ThreadPostRequest {

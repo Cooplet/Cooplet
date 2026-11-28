@@ -1,16 +1,19 @@
 use cooplet_protocol::{
-    AggregateType, AnswerPayload, ErrorCode, EventKind, MessageId, QuestionPayload,
+    AggregateType, AnswerPayload, DeliveryMode, DeliveryState, ErrorCode, EventKind, MessageId,
+    OperationId, ParticipantId, QuestionPayload, RunId,
 };
 use cooplet_storage::EventNotice;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 
-use super::model::{SendMessageRequest, invalid, message_missing};
-use super::queries::decode_optional;
+use super::model::{MessageView, SendMessageRequest, invalid, message_missing};
+use super::queries::{CACHED_MESSAGE_TTL_MS, decode_optional, sql_error, store_message};
 use crate::{
     bridge::require_local_authority,
     error::{NodeError, Result},
+    operations::Operation,
     storage::append_event,
+    workflows::{ask::ASK_KIND, publish_operation_finished},
 };
 
 pub(super) fn validate_reply(
@@ -67,7 +70,15 @@ pub(super) fn answer_denial(
     question: &QuestionPayload,
     now: i64,
 ) -> rusqlite::Result<Option<NodeError>> {
-    if question.expires_at_ms.is_some_and(|expiry| expiry <= now) {
+    let expired = question.expires_at_ms.is_some_and(|expiry| expiry <= now)
+        || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages AS m
+             JOIN operations AS o ON o.operation_id = m.operation_id
+             WHERE m.message_id = ?1 AND m.expires_at_ms <= ?2 AND o.kind = ?3)",
+            params![question_id.as_str(), now, ASK_KIND],
+            |row| row.get(0),
+        )?;
+    if expired {
         return Ok(Some(NodeError::new(
             ErrorCode::QuestionExpired,
             "The question has expired",
@@ -87,6 +98,112 @@ pub(super) fn answer_denial(
         )
         .with_extension("existing_answer_id", id)
     }))
+}
+
+pub(crate) fn local_workflow_deadline(question: &QuestionPayload, created_at: i64) -> i64 {
+    let retained_until = created_at.saturating_add(CACHED_MESSAGE_TTL_MS);
+    question
+        .expires_at_ms
+        .map_or(retained_until, |expiry| expiry.min(retained_until))
+}
+
+pub(crate) fn reserve_workflow_question(
+    tx: &Transaction<'_>,
+    operation: &Operation,
+    address: &ParticipantId,
+    question: QuestionPayload,
+    now: i64,
+) -> Result<EventNotice> {
+    let active_address: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM participants
+         WHERE participant_id = ?1 AND kind = 'system' AND state = 'idle')",
+        [address.as_str()],
+        |row| row.get(0),
+    )?;
+    if !active_address {
+        return Err(NodeError::internal("The workflow mailbox is not active"));
+    }
+    let operator = tx
+        .query_row(
+            "SELECT participant_id FROM participants
+             WHERE kind = 'human' AND name = 'operator' AND state != 'stopped'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            NodeError::new(
+                ErrorCode::NotFound,
+                "The local human operator was not found",
+            )
+        })?;
+    let message_id = MessageId::generate()?;
+    operation.reserve(tx, now, Some(message_id.as_str()))?;
+    store_message(
+        tx,
+        &MessageView {
+            message_id,
+            sender_id: address.to_string(),
+            recipient_id: operator,
+            in_reply_to: None,
+            body: String::new(),
+            attachments: Vec::new(),
+            question: Some(question),
+            answer: None,
+            delivery_mode: DeliveryMode::DirectNow,
+            delivery_state: DeliveryState::Delivered,
+            delivery_detail: None,
+            operation_id: Some(operation.id.clone()),
+            created_at_ms: now,
+            delivered_at_ms: Some(now),
+        },
+        "[]",
+        None,
+    )
+}
+
+pub(super) fn is_workflow_question(
+    tx: &Transaction<'_>,
+    question_id: &MessageId,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages AS m
+         JOIN operations AS o ON o.operation_id = m.operation_id
+         WHERE m.message_id = ?1 AND m.hub_message_id IS NULL AND m.question_json IS NOT NULL
+           AND o.kind = ?2 AND o.resource_id = m.message_id)",
+        params![question_id.as_str(), ASK_KIND],
+        |row| row.get(0),
+    )
+}
+
+pub(super) fn finish_workflow_answer(
+    tx: &Transaction<'_>,
+    question_id: &MessageId,
+    answer: &AnswerPayload,
+    now: i64,
+) -> rusqlite::Result<Option<EventNotice>> {
+    let json = serde_json::to_string(answer).map_err(sql_error)?;
+    let operation = tx
+        .query_row(
+            "UPDATE operations SET state = 'succeeded', result_json = ?3, updated_at_ms = ?4
+             WHERE operation_id = (
+                 SELECT operation_id FROM messages WHERE message_id = ?1 AND hub_message_id IS NULL
+             ) AND kind = ?2 AND resource_id = ?1 AND state = 'in_progress'
+             RETURNING operation_id, actor_id",
+            params![question_id.as_str(), ASK_KIND, json, now],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    operation
+        .map(|(op, actor)| {
+            publish_operation_finished(
+                tx,
+                &RunId::parse(&actor).map_err(sql_error)?,
+                &OperationId::parse(&op).map_err(sql_error)?,
+                now,
+            )
+        })
+        .transpose()
 }
 
 pub(super) fn answered_event(

@@ -2,7 +2,8 @@ use std::{collections::HashSet, io};
 
 use cooplet_protocol::{
     AggregateType, ApprovalWaitKind, ErrorCode, EventKind, HubId, NodeEventPayload, NodeId,
-    ParticipantId, ParticipantState, ParticipantWire, TemplateSummary, WorkflowSummary,
+    ParticipantId, ParticipantState, ParticipantWire, TemplateSummary, WorkflowParticipantWire,
+    WorkflowSummary,
 };
 use cooplet_storage::{EventNotice, WriteError, WriteOutcome};
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -92,6 +93,17 @@ pub(super) fn upsert_participant(
     participant: &ParticipantWire,
     now: i64,
 ) -> Result<(), HubError> {
+    let mut capabilities = participant.capabilities.clone();
+    let object = capabilities
+        .as_object_mut()
+        .ok_or_else(|| HubError::invalid("Invalid participant capabilities."))?;
+    object.remove("workflow_participant");
+    if let Some(workflow) = &participant.workflow {
+        object.insert(
+            "workflow_participant".into(),
+            serde_json::to_value(workflow)?,
+        );
+    }
     tx.prepare_cached(
         "INSERT INTO node_participants
            (node_id, participant_id, kind, name, client_kind, workspace_dir, state,
@@ -111,7 +123,7 @@ pub(super) fn upsert_participant(
         participant.client_kind,
         participant.workspace_dir,
         participant.state.as_str(),
-        serde_json::to_string(&participant.capabilities)?,
+        serde_json::to_string(&capabilities)?,
         ApprovalView::from_participant(participant).encode(participant.state)?,
         key.epoch,
         now,
@@ -278,6 +290,7 @@ struct PreviousParticipant {
     name: String,
     state: ParticipantState,
     approval_json: Option<String>,
+    workflow_generation: Option<u64>,
 }
 
 fn previous_participant(
@@ -287,7 +300,8 @@ fn previous_participant(
 ) -> Result<Option<PreviousParticipant>, HubError> {
     Ok(tx
         .prepare_cached(
-            "SELECT name, state, approval_json FROM node_participants
+            "SELECT name, state, approval_json, json_extract(capabilities_json, '$.workflow_participant.generation')
+               FROM node_participants
                WHERE node_id = ?1 AND participant_id = ?2 AND synced_epoch = ?3",
         )?
         .query_row(
@@ -297,6 +311,7 @@ fn previous_participant(
                     name: row.get(0)?,
                     state: crate::storage::sql::parse_col(row, 1)?,
                     approval_json: row.get(2)?,
+                    workflow_generation: row.get(3)?,
                 })
             },
         )
@@ -313,6 +328,15 @@ fn apply_event(
     let (kinds, aggregate_type, aggregate_id, data, idle) = match event {
         NodeEventPayload::ParticipantDeclared { participant } => {
             let previous = previous_participant(tx, key, &participant.participant_id)?;
+            if let Some(previous_generation) =
+                previous.as_ref().and_then(|row| row.workflow_generation)
+                && participant
+                    .workflow
+                    .as_ref()
+                    .is_none_or(|workflow| workflow.generation() < previous_generation)
+            {
+                return Ok((None, Vec::new()));
+            }
             if previous.is_none() {
                 let count: usize = tx.query_row(
                     "SELECT COUNT(*) FROM node_participants WHERE node_id = ?1",
@@ -343,19 +367,26 @@ fn apply_event(
             } else {
                 vec![EventKind::ParticipantCreated]
             };
+            let idle = (participant.state == ParticipantState::Idle
+                && !matches!(
+                    &participant.workflow,
+                    Some(WorkflowParticipantWire::System { .. })
+                ))
+            .then(|| participant.participant_id.clone());
             if change_kinds.is_empty() {
-                let idle = (participant.state == ParticipantState::Idle)
-                    .then_some(participant.participant_id);
                 return Ok((idle, Vec::new()));
             }
             let mut data = serde_json::to_value(&participant)?;
+            if let Some(object) = data.as_object_mut() {
+                object.remove("workflow");
+            }
             data["intake_state"] = json!(participant.state.intake_state());
             (
                 change_kinds,
                 AggregateType::Participant,
                 participant.participant_id.to_string(),
                 data,
-                (participant.state == ParticipantState::Idle).then_some(participant.participant_id),
+                idle,
             )
         }
         NodeEventPayload::ParticipantStateChanged {
@@ -407,6 +438,43 @@ fn apply_event(
                 participant_id.to_string(),
                 data,
                 (state == ParticipantState::Idle).then_some(participant_id),
+            )
+        }
+        NodeEventPayload::WorkflowParticipantRetired {
+            participant_id,
+            generation,
+        } => {
+            let name: Option<String> = tx
+                .prepare_cached(
+                    "DELETE FROM node_participants
+                 WHERE node_id = ?1 AND participant_id = ?2 AND synced_epoch = ?3
+                   AND json_extract(capabilities_json, '$.workflow_participant.generation') = ?4
+                 RETURNING name",
+                )?
+                .query_row(
+                    params![
+                        key.node_id.as_str(),
+                        participant_id.as_str(),
+                        key.epoch,
+                        generation
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(name) = name else {
+                return Ok((None, Vec::new()));
+            };
+            (
+                vec![EventKind::ParticipantStopped],
+                AggregateType::Participant,
+                participant_id.to_string(),
+                json!({
+                    "participant_id": participant_id,
+                    "name": name,
+                    "state": ParticipantState::Stopped,
+                    "intake_state": ParticipantState::Stopped.intake_state(),
+                }),
+                None,
             )
         }
         event => {

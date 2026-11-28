@@ -76,6 +76,7 @@ async fn byte_bounded_pages_preserve_the_next_match_and_advance_through_filtered
             &node.info.node_id,
             cursor,
             kinds.as_deref(),
+            None,
             100,
         )
     };
@@ -133,6 +134,7 @@ async fn pruning_between_stream_batches_reports_resync_without_a_broadcast() -> 
         &node.info.node_id,
         Cursor::Open(0),
         None,
+        None,
         CATCH_UP_BATCH,
     )
     .await?
@@ -146,6 +148,7 @@ async fn pruning_between_stream_batches_reports_resync_without_a_broadcast() -> 
         node: node.info.node_id.clone(),
         kinds: None,
         token: TokenId::generate()?,
+        workflow: None,
         events: receiver,
         shutdown: stopping,
         cursor: page.next_seq,
@@ -203,6 +206,7 @@ async fn broadcast_lag_replays_commits_and_revocation_closes_the_stream() -> Tes
         node: node.info.node_id.clone(),
         kinds: None,
         token,
+        workflow: None,
         events: node.engine.db().subscribe(),
         shutdown: stopping,
         cursor: 0,
@@ -356,6 +360,7 @@ async fn multi_kind_pages_preserve_strict_seq_order_and_byte_budget() -> TestRes
         &node.info.node_id,
         Cursor::Open(0),
         kinds.as_deref(),
+        None,
         2,
     )
     .await?
@@ -376,6 +381,7 @@ async fn multi_kind_pages_preserve_strict_seq_order_and_byte_budget() -> TestRes
         &node.info.node_id,
         Cursor::Open(first.next_seq),
         kinds.as_deref(),
+        None,
         10,
     )
     .await?
@@ -407,6 +413,7 @@ async fn stream_advances_cursor_across_non_matching_notices_before_reading_match
         node: node.info.node_id.clone(),
         kinds: Some(vec![EventKind::MessageCreated]),
         token: TokenId::generate()?,
+        workflow: None,
         events: receiver,
         shutdown: stopping,
         cursor: 0,

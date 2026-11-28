@@ -498,3 +498,5 @@ pub trait ClientAdapter: Send + Sync {
         live: Option<&'a SessionHandle>,
     ) -> BoxFuture<'a, Result<TuiAttachPlan>>;
 }
+
+pub(crate) use runtime::{WorkflowOpenRequest, WorkflowOpenResult};

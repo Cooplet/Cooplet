@@ -116,7 +116,7 @@ impl OpenNode {
                 verified,
             )
             .await?;
-            recover(&engine, now).await?;
+            recover(&engine, now, &state_dir).await?;
             let retained_runtime = engine
                 .reads()
                 .read(|conn| {
@@ -231,6 +231,17 @@ fn preflight(
 ) -> Result<(), StorageError> {
     let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == 0 {
+        let has_objects: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema
+             WHERE substr(name, 1, 7) <> 'sqlite_')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_objects {
+            return Err(StorageError::IncompatibleDatabase(
+                "An unversioned Node database already contains schema objects".into(),
+            ));
+        }
         return Ok(());
     }
     check_v1_schema(conn)?;

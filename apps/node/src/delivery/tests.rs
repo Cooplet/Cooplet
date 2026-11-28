@@ -294,6 +294,111 @@ async fn question_accepts_one_answer_and_replays_it_after_expiry() -> TestResult
 }
 
 #[tokio::test]
+async fn workflow_mailbox_answer_settles_the_pending_effect_in_the_same_transaction() -> TestResult
+{
+    use cooplet_protocol::{EventKind, OperationId, RunId, canonical_sha256};
+
+    use crate::{operations::Operation, workflows::ask::ASK_KIND};
+
+    let fixture = Fixture::start().await?;
+    let run_id = RunId::generate()?;
+    let mailbox = run_id.system_participant();
+    let question = question(Some(NOW + 100));
+    let operation = Operation {
+        id: OperationId::generate()?,
+        actor_id: run_id.to_string(),
+        key: "test-workflow-question".into(),
+        kind: ASK_KIND,
+        hash: canonical_sha256(&question)?,
+        bridge_origin: None,
+    };
+    let write_mailbox = mailbox.clone();
+    let write_operation = operation.clone();
+    let question_id: String = fixture
+        .open
+        .engine
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO participants (participant_id,kind,name,state,created_at_ms,updated_at_ms)
+                 VALUES (?1,'system','workflow-test','idle',?2,?2)",
+                params![write_mailbox.as_str(), NOW],
+            )?;
+            let event = super::reserve_workflow_question(
+                tx,
+                &write_operation,
+                &write_mailbox,
+                question,
+                NOW,
+            )?;
+            let id = tx.query_row(
+                "SELECT resource_id FROM operations WHERE operation_id = ?1",
+                [write_operation.id.as_str()],
+                |row| row.get(0),
+            )?;
+            Ok::<_, cooplet_storage::WriteError<crate::error::NodeError>>(
+                WriteOutcome::with_events(id, vec![event]),
+            )
+        })
+        .await?;
+    let mut notices = fixture.open.engine.db().subscribe();
+    let question_id = MessageId::parse(&question_id)?;
+    let outcome = AnswerPayload {
+        selected_option_ids: Vec::new(),
+        text: Some("Proceed".into()),
+    };
+    let mut answer = message(mailbox.as_str(), "");
+    answer.in_reply_to = Some(question_id);
+    answer.answer = Some(outcome.clone());
+    let (one, two) = tokio::join!(
+        fixture.service.send(
+            fixture.operator()?,
+            "workflow-answer-one".into(),
+            answer.clone()
+        ),
+        fixture
+            .service
+            .send(fixture.operator()?, "workflow-answer-two".into(), answer),
+    );
+    let (receipt, rejected) = match (one, two) {
+        (Ok(receipt), Err(rejected)) | (Err(rejected), Ok(receipt)) => (receipt, rejected),
+        _ => return Err("The workflow question did not admit exactly one answer".into()),
+    };
+    assert_eq!(receipt.delivery_state, DeliveryState::Delivered);
+    assert_eq!(rejected.code(), ErrorCode::QuestionAlreadyAnswered);
+
+    let mut finished = 0;
+    while let Ok(notice) = notices.try_recv() {
+        finished += usize::from(notice.kind == EventKind::WorkflowOperationFinished);
+    }
+    assert_eq!(finished, 1);
+    let answer_id = receipt.message_id.ok_or("Missing saved answer")?;
+    fixture
+        .open
+        .engine
+        .db()
+        .write_sqlite(move |tx| {
+            tx.execute(
+                "DELETE FROM messages WHERE message_id = ?1",
+                [answer_id.as_str()],
+            )?;
+            Ok(WriteOutcome::new(()))
+        })
+        .await?;
+    let remembered = fixture
+        .open
+        .engine
+        .reads()
+        .read(move |db| {
+            // The saved outcome survives the short-lived answer message.
+            Ok(operation.lookup(db))
+        })
+        .await??;
+    assert_eq!(remembered, Some(serde_json::to_value(outcome)?));
+    fixture.stop().await
+}
+
+#[tokio::test]
 async fn hub_projection_requires_hub_authority_without_reserving_key() -> TestResult {
     let fixture = Fixture::start().await?;
     let remote = UserId::generate()?;

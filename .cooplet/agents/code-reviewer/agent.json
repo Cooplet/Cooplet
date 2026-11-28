@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "client": "codex",
+  "title": "Code reviewer",
+  "description": "Reviews a workspace against the task and returns a structured verdict."
+}

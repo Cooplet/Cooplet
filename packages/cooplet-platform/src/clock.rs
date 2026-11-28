@@ -153,6 +153,7 @@ struct AdmissionState {
     deadline: MonoInstant,
     expired: AtomicBool,
     clock: Option<Arc<dyn MonoClock>>,
+    parent: Option<AdmissionGuard>,
 }
 
 impl fmt::Debug for AdmissionGuard {
@@ -175,11 +176,31 @@ impl AdmissionGuard {
     }
 
     fn starting_at(now: MonoInstant, ttl: Duration, clock: Option<Arc<dyn MonoClock>>) -> Self {
+        Self::with_parent(now, ttl, clock, None)
+    }
+
+    /// Give one effect a shorter deadline while retaining its owner's
+    /// ability to close admission. Expiring the child leaves siblings open.
+    pub fn with_limit(&self, ttl: Duration) -> Self {
+        let clock = self.state.clock.clone();
+        let now = clock
+            .as_ref()
+            .map_or_else(MonotonicClock::now, |clock| clock.now());
+        Self::with_parent(now, ttl, clock, Some(self.clone()))
+    }
+
+    fn with_parent(
+        now: MonoInstant,
+        ttl: Duration,
+        clock: Option<Arc<dyn MonoClock>>,
+        parent: Option<Self>,
+    ) -> Self {
         Self {
             state: Arc::new(AdmissionState {
                 deadline: now.after(ttl),
                 expired: AtomicBool::new(ttl.is_zero() || now == MonoInstant::INVALID),
                 clock,
+                parent,
             }),
         }
     }
@@ -213,6 +234,10 @@ impl AdmissionGuard {
             self.state.expired.store(true, Ordering::Release);
             return None;
         };
+        let remaining = match &self.state.parent {
+            Some(parent) => remaining.min(parent.remaining_at(now)?),
+            None => remaining,
+        };
         (!self.state.expired.load(Ordering::Acquire)).then_some(remaining)
     }
 }
@@ -221,6 +246,20 @@ impl AdmissionGuard {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn shorter_admission_keeps_parent_revocation_and_isolates_expiration() {
+        let root = AdmissionGuard::new(Duration::from_secs(10));
+        let first = root.with_limit(Duration::from_secs(1));
+        let second = root.with_limit(Duration::from_secs(2));
+        let remaining = first.remaining_ms();
+        assert!(remaining.is_some_and(|remaining| remaining <= 1_000));
+        first.expire();
+        assert!(first.is_expired());
+        assert!(!second.is_expired());
+        root.expire();
+        assert!(second.is_expired());
+    }
 
     struct TestClock(AtomicU64);
 

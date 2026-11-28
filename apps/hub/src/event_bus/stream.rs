@@ -111,6 +111,7 @@ pub(super) fn is_thread_event_kind(kind: EventKind) -> bool {
         | EventKind::WorkflowRunFinished
         | EventKind::WorkflowStepStarted
         | EventKind::WorkflowStepCompleted
+        | EventKind::WorkflowOperationFinished
         | EventKind::WorkflowLog => false,
     }
 }

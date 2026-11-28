@@ -9,7 +9,7 @@ use cooplet_client::{BearerToken, ClientConfig, CoopletClient, Destination};
 use cooplet_platform::{PlatformError, PrivateFs, random_bytes};
 use cooplet_protocol::{
     AuthorKind, ErrorCode, InfoResponse, NodeId, ParticipantId, ParticipantKind, PrincipalKind,
-    ServiceScope, TokenId, WhoamiResponse,
+    RunId, ServiceScope, TokenId, WhoamiResponse,
 };
 use cooplet_storage::ReadPool;
 use hmac::{Hmac, Mac};
@@ -227,6 +227,51 @@ pub struct Principal {
     pub token_id: TokenId,
 }
 
+#[derive(Clone)]
+pub(crate) struct WorkflowAccess {
+    pub run_id: RunId,
+    pub token_id: TokenId,
+}
+
+impl WorkflowAccess {
+    pub(crate) fn require_active(&self, conn: &Connection, now: i64) -> Result<()> {
+        let active: bool = conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM participant_credentials c JOIN workflow_runs r
+                  ON r.run_id = c.workflow_run_id
+                WHERE c.token_id = ?1 AND c.actor_id = ?2 AND r.run_id = ?2
+                  AND c.principal_kind = 'workflow_run' AND c.participant_id IS NULL
+                  AND c.revoked_at_ms IS NULL AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?3)
+                  AND r.state = 'running' AND r.runner_pid IS NOT NULL
+            )",
+            params![self.token_id.as_str(), self.run_id.as_str(), now],
+            |row| row.get(0),
+        )?;
+        if active { Ok(()) } else { Err(unauthorized()) }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WorkflowCredential {
+    pub id: TokenId,
+    secret: String,
+}
+
+impl WorkflowCredential {
+    pub(crate) fn new() -> Result<Self> {
+        let mut key = [0; 32];
+        random_bytes(&mut key).map_err(NodeError::internal)?;
+        Ok(Self {
+            id: TokenId::generate()?,
+            secret: hex(&key),
+        })
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.secret.as_bytes()
+    }
+}
+
 impl Principal {
     pub fn actor_id(&self) -> &str {
         &self.identity.actor_id
@@ -234,6 +279,31 @@ impl Principal {
 
     pub fn kind(&self) -> PrincipalKind {
         self.identity.principal_kind
+    }
+
+    pub(crate) fn workflow_access(&self, run_id: &RunId) -> Result<WorkflowAccess> {
+        let access = self.workflow_identity()?;
+        if &access.run_id == run_id {
+            Ok(access)
+        } else {
+            Err(NodeError::new(
+                ErrorCode::NotFound,
+                "The workflow run was not found",
+            ))
+        }
+    }
+
+    pub(crate) fn workflow_identity(&self) -> Result<WorkflowAccess> {
+        if self.kind() != PrincipalKind::WorkflowRun {
+            return Err(NodeError::new(
+                ErrorCode::Forbidden,
+                "A workflow run credential is required",
+            ));
+        }
+        Ok(WorkflowAccess {
+            run_id: RunId::parse(self.actor_id()).map_err(|_| unauthorized())?,
+            token_id: self.token_id.clone(),
+        })
     }
 
     pub fn author_kind(&self) -> AuthorKind {
@@ -319,6 +389,27 @@ impl Auth {
         Ok(())
     }
 
+    pub(crate) fn insert_workflow_credential(
+        &self,
+        conn: &Connection,
+        credential: &WorkflowCredential,
+        run_id: &RunId,
+        now: i64,
+    ) -> rusqlite::Result<()> {
+        let digest = hex(&self
+            .mac(PrincipalKind::WorkflowRun, &credential.secret)
+            .map_err(sql_conversion)?
+            .finalize()
+            .into_bytes());
+        conn.execute(
+            "INSERT INTO participant_credentials
+             (token_id, principal_kind, actor_id, scopes_json, verifier_hmac, workflow_run_id, created_at_ms)
+             VALUES (?1, 'workflow_run', ?2, '[]', ?3, ?2, ?4)",
+            params![credential.id.as_str(), run_id.as_str(), digest, now],
+        )?;
+        Ok(())
+    }
+
     pub fn operator_matches(
         &self,
         conn: &Connection,
@@ -357,8 +448,13 @@ impl Auth {
         Ok(reads
             .read(move |conn| {
                 conn.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM participant_credentials WHERE token_id = ?1
-                    AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms > ?2))",
+                    "SELECT EXISTS (SELECT 1 FROM participant_credentials c WHERE c.token_id = ?1
+                    AND c.revoked_at_ms IS NULL AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?2)
+                    AND (c.principal_kind != 'workflow_run' OR EXISTS (
+                        SELECT 1 FROM workflow_runs r WHERE r.run_id = c.workflow_run_id
+                          AND r.run_id = c.actor_id AND r.state = 'running'
+                          AND r.runner_pid IS NOT NULL AND c.participant_id IS NULL
+                    )))",
                     params![token_id.as_str(), now],
                     |row| row.get(0),
                 )
@@ -383,7 +479,12 @@ impl Auth {
                     c.verifier_hmac, COALESCE(p.name, c.actor_id), p.kind
              FROM participant_credentials c LEFT JOIN participants p USING (participant_id)
              WHERE c.verifier_hmac IN (?1, ?2, ?3, ?4)
-               AND c.revoked_at_ms IS NULL AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?5)",
+               AND c.revoked_at_ms IS NULL AND (c.expires_at_ms IS NULL OR c.expires_at_ms > ?5)
+               AND (c.principal_kind != 'workflow_run' OR EXISTS (
+                   SELECT 1 FROM workflow_runs r WHERE r.run_id = c.workflow_run_id
+                     AND r.run_id = c.actor_id AND r.state = 'running'
+                     AND r.runner_pid IS NOT NULL AND c.participant_id IS NULL
+               ))",
         )?;
         let candidate = rows
             .query_row(

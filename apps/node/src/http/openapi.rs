@@ -11,7 +11,8 @@ use utoipa::{
     },
 };
 
-use super::{blobs, bridge, events, routes, threads};
+use super::{blobs, bridge, events, routes, threads, workflows};
+use crate::workflows::{agents, ask, threads as workflow_threads};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -25,6 +26,11 @@ use super::{blobs, bridge, events, routes, threads};
         bridge::enroll, blobs::relay, threads::create, threads::list, threads::get,
         threads::close, threads::post, threads::read, threads::pin_set, threads::pin_delete,
         threads::wait, threads::members, threads::join, threads::leave, threads::resume,
+        workflows::start, workflows::get, workflows::cancel, workflows::resume,
+        workflows::steps::read_steps, workflows::steps::write_step, workflows::finish,
+        workflows::log, workflows::operation, events::workflow_stream,
+        agents::run_once, agents::spawn, agents::run, agents::send, agents::stop, ask::post,
+        workflow_threads::create, workflow_threads::post, workflow_threads::read, workflow_threads::pin,
     ),
     components(schemas(ProblemDetails)),
     modifiers(&HttpResponses)

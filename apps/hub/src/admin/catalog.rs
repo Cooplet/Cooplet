@@ -57,14 +57,14 @@ const LIST_NODES_SCOPED: &str = "
      ORDER BY node_id LIMIT ?3";
 const LIST_PARTICIPANTS_UNSCOPED: &str = "
     SELECT p.node_id, p.participant_id, p.kind, p.name, p.client_kind, p.workspace_dir,
-           p.state, p.capabilities_json, p.synced_epoch, p.updated_at_ms, p.approval_json
+           p.state, json_remove(p.capabilities_json, '$.workflow_participant'), p.synced_epoch, p.updated_at_ms, p.approval_json
       FROM node_participants p JOIN nodes n USING (node_id)
      WHERE (p.node_id, p.participant_id) > (?1, ?2)
        AND n.revoked_at_ms IS NULL AND n.status != 'revoked'
      ORDER BY p.node_id, p.participant_id LIMIT ?3";
 const LIST_PARTICIPANTS_SCOPED: &str = "
     SELECT p.node_id, p.participant_id, p.kind, p.name, p.client_kind, p.workspace_dir,
-           p.state, p.capabilities_json, p.synced_epoch, p.updated_at_ms, p.approval_json
+           p.state, json_remove(p.capabilities_json, '$.workflow_participant'), p.synced_epoch, p.updated_at_ms, p.approval_json
       FROM nodes n CROSS JOIN node_participants p ON p.node_id = n.node_id
      WHERE n.node_id IN (SELECT value FROM json_each(?3)) AND n.node_id >= ?1
        AND p.participant_id > CASE WHEN n.node_id = ?1 THEN ?2 ELSE '' END

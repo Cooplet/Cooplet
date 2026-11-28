@@ -1,7 +1,10 @@
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use cooplet_platform::{ProcessHandle, ProcessIdentity, TerminateOutcome, current_linux_boot_id};
-use cooplet_protocol::{AggregateType, EventKind, ParticipantState};
+use cooplet_protocol::{ParticipantState, RunId, WorkflowRunState};
 use cooplet_storage::{DbActor, EventNotice, StorageEngine, StorageError, WriteOutcome};
 use rusqlite::{Connection, Row, Transaction, params};
 use serde_json::json;
@@ -9,8 +12,16 @@ use tokio::sync::watch;
 
 use super::{
     DAY_MS,
-    events::{append_event, delivery_event, participant_event, read_node_id},
+    events::{delivery_event, participant_event},
     gc::expire_queued,
+};
+use crate::workflows::{
+    agents::{finish_queued_for_run, recover_run_once},
+    ask::retire_pending,
+    lifecycle::{
+        append_finished, cancellation_requested, finish_cancel_receipts, interrupted_error,
+        retire_workflow_address, sweep_tokens, worker_cleanup_confirmed,
+    },
 };
 
 const CLEANUP_BUDGET: Duration = Duration::from_secs(5);
@@ -52,20 +63,45 @@ pub(crate) async fn retry_recovery_write(
 }
 
 /// Reconcile durable state before accepting commands or enabling retention.
-pub async fn recover(engine: &StorageEngine, now_ms: i64) -> Result<(), StorageError> {
-    recover_with_boot_id(engine, now_ms, current_linux_boot_id()).await
+pub async fn recover(
+    engine: &StorageEngine,
+    now_ms: i64,
+    state_dir: &Path,
+) -> Result<(), StorageError> {
+    recover_inner(engine, now_ms, current_linux_boot_id(), Some(state_dir)).await
 }
 
+#[cfg(test)]
 pub(super) async fn recover_with_boot_id(
     engine: &StorageEngine,
     now_ms: i64,
     boot_id: Option<String>,
+) -> Result<(), StorageError> {
+    recover_inner(engine, now_ms, boot_id, None).await
+}
+
+async fn recover_inner(
+    engine: &StorageEngine,
+    now_ms: i64,
+    boot_id: Option<String>,
+    state_dir: Option<&Path>,
 ) -> Result<(), StorageError> {
     let recovery_boot_id = boot_id.clone();
     engine
         .db()
         .write_sqlite(move |tx| recover_transactions(tx, now_ms, recovery_boot_id.as_deref()))
         .await?;
+    let token_cleanup_confirmed = if let Some(state_dir) = state_dir.map(Path::to_path_buf) {
+        match tokio::task::spawn_blocking(move || sweep_tokens(&state_dir)).await? {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "Could not verify workflow credential cleanup on startup");
+                false
+            }
+        }
+    } else {
+        true
+    };
 
     let candidates = engine
         .reads()
@@ -79,7 +115,7 @@ pub(super) async fn recover_with_boot_id(
             .await?;
     engine
         .db()
-        .write_sqlite(move |tx| finalize_cleanup(tx, now_ms, proofs))
+        .write_sqlite(move |tx| finalize_cleanup(tx, now_ms, proofs, token_cleanup_confirmed))
         .await
 }
 
@@ -93,7 +129,7 @@ fn recover_transactions(
     tx.execute(
         "UPDATE participant_credentials SET revoked_at_ms = ?1
          WHERE revoked_at_ms IS NULL AND (
-             workflow_run_id IN (SELECT run_id FROM workflow_runs WHERE state = 'running')
+             principal_kind = 'workflow_run'
              OR participant_id IN (
                  SELECT participant_id FROM participants
                  WHERE ephemeral_for_run_id IN (SELECT run_id FROM workflow_runs WHERE state = 'running')
@@ -106,7 +142,7 @@ fn recover_transactions(
         "detail": INTERRUPTED_ON_STARTUP,
     });
     tx.execute(
-        "UPDATE workflow_runs SET state = 'interrupted', error_json = ?2,
+        "UPDATE workflow_runs SET state = 'interrupted', result_json = NULL, error_json = ?2,
              updated_at_ms = ?1, finished_at_ms = NULL WHERE state = 'running'",
         params![now, cleanup_error.to_string()],
     )?;
@@ -131,8 +167,16 @@ fn recover_delivery(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Vec<Even
         .collect::<rusqlite::Result<Vec<_>>>()?;
     finish_unconfirmed_answers(tx, now, None)?;
     tx.execute(
-        "UPDATE operations SET state = 'unknown', updated_at_ms = ?1
-         WHERE state IN ('accepted', 'in_progress')",
+        "UPDATE operations AS o SET state = 'unknown', updated_at_ms = ?1
+         WHERE o.state IN ('accepted', 'in_progress')
+           AND o.kind NOT IN ('workflow.cancel', 'workflow.ask', 'workflow.thread.create',
+                              'workflow.thread.post', 'workflow.thread.pin', 'workflow.thread.blob')
+           AND NOT (o.kind = 'workflow.agent.run_once'
+                    AND (o.result_json IS NOT NULL OR o.error_json IS NOT NULL))
+           AND NOT (o.kind = 'workflow.agent.run' AND EXISTS (
+               SELECT 1 FROM intake_queue q JOIN messages m ON m.message_id = q.message_id
+               WHERE m.operation_id = o.operation_id AND q.state = 'queued'
+           ))",
         [now],
     )?;
     tx.execute(
@@ -263,7 +307,15 @@ fn complete_rebooted_participants(
     let mut rebooted = tx
         .prepare(
             "UPDATE participants SET state = 'stopped', updated_at_ms = ?1, stopped_at_ms = ?1,
-                 adapter_binding_json = json_remove(adapter_binding_json, '$.core.lifecycle_block'),
+                 adapter_binding_json = json_set(
+                     json_remove(adapter_binding_json, '$.core.lifecycle_block'),
+                     '$.core.state_reason',
+                     CASE WHEN EXISTS (
+                         SELECT 1 FROM workflow_runs r WHERE r.run_id = ephemeral_for_run_id
+                           AND r.state IN ('running', 'interrupted')
+                           AND json_extract(r.error_json, '$.detail') IS NOT 'cancellation_requested'
+                     ) THEN 'workflow_interrupted' ELSE 'host_rebooted' END
+                 ),
                  runtime_pid = NULL, runtime_pgid = NULL, runtime_start_token = NULL
              WHERE kind = 'agent' AND state = 'unknown' AND process_ownership = 'managed'
                AND json_extract(adapter_binding_json, '$.core.lifecycle_block.kind')
@@ -310,6 +362,8 @@ struct Run {
     id: String,
     name: String,
     identity: StoredIdentity,
+    boot_id: Option<String>,
+    error: Option<String>,
     participants: Vec<ManagedParticipant>,
 }
 
@@ -350,7 +404,8 @@ impl StoredIdentity {
 fn cleanup_candidates(conn: &Connection) -> rusqlite::Result<Vec<Run>> {
     let mut runs = conn
         .prepare(
-            "SELECT run_id, workflow_name, runner_pid, runner_pgid, runner_start_token
+            "SELECT run_id, workflow_name, runner_pid, runner_pgid, runner_start_token,
+                    attempt_boot_id, error_json
              FROM workflow_runs WHERE state = 'interrupted' AND finished_at_ms IS NULL
              ORDER BY run_id",
         )?
@@ -359,6 +414,8 @@ fn cleanup_candidates(conn: &Connection) -> rusqlite::Result<Vec<Run>> {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 identity: StoredIdentity::read(row, 2)?,
+                boot_id: row.get(5)?,
+                error: row.get(6)?,
                 participants: Vec::new(),
             })
         })?
@@ -403,7 +460,11 @@ fn reconcile_processes(candidates: Vec<Run>, boot_id: Option<&str>) -> Vec<Clean
         if Instant::now() >= deadline {
             break;
         }
-        let runner_gone = terminate(&run.identity, deadline);
+        let runner_gone = worker_cleanup_confirmed(run.error.as_deref())
+            || boot_id
+                .zip(run.boot_id.as_deref())
+                .is_some_and(|(current, previous)| current != previous)
+            || terminate(&run.identity, deadline);
         let stopped_participants = std::mem::take(&mut run.participants)
             .into_iter()
             .filter_map(|participant| {
@@ -411,13 +472,11 @@ fn reconcile_processes(candidates: Vec<Run>, boot_id: Option<&str>) -> Vec<Clean
                 Some((participant, reason))
             })
             .collect::<Vec<_>>();
-        if runner_gone || !stopped_participants.is_empty() {
-            proofs.push(CleanupProof {
-                run,
-                runner_gone,
-                stopped_participants,
-            });
-        }
+        proofs.push(CleanupProof {
+            run,
+            runner_gone,
+            stopped_participants,
+        });
     }
     proofs
 }
@@ -461,11 +520,14 @@ fn finalize_cleanup(
     tx: &Transaction<'_>,
     now: i64,
     proofs: Vec<CleanupProof>,
+    token_cleanup_confirmed: bool,
 ) -> rusqlite::Result<WriteOutcome<()>> {
     let mut events = Vec::new();
     for proof in proofs {
+        let run_id = RunId::parse(&proof.run.id).map_err(super::bad_data)?;
+        let cancelling = cancellation_requested(proof.run.error.as_deref());
         for (participant, reason) in proof.stopped_participants {
-            if stop_managed(tx, now, &proof.run.id, &participant)? {
+            if stop_managed(tx, now, &proof.run.id, &participant, !cancelling)? {
                 revoke_participant_credentials(tx, now, &participant.id)?;
                 events.push(participant_event(
                     tx,
@@ -477,25 +539,64 @@ fn finalize_cleanup(
                 )?);
             }
         }
-        if proof.runner_gone && finish_interrupted_run(tx, now, &proof.run)? {
-            let node_id = read_node_id(tx)?;
-            events.push(append_event(
+        events.extend(recover_run_once(tx, now, &run_id)?);
+        let terminal = if cancelling {
+            WorkflowRunState::Cancelled
+        } else {
+            WorkflowRunState::Interrupted
+        };
+        let error = interrupted_error(proof.run.error.as_deref());
+        if token_cleanup_confirmed
+            && proof.runner_gone
+            && finish_run_cleanup(tx, now, &proof.run, terminal, error.as_deref())?
+        {
+            if let Some(notice) = retire_workflow_address(tx, now, &run_id)? {
+                events.push(notice);
+            }
+            if cancelling {
+                finish_cancel_receipts(tx, now, &run_id)?;
+                retire_pending(tx, &run_id, now)?;
+                events.extend(finish_queued_for_run(tx, now, &run_id)?);
+            }
+            events.push(append_finished(
                 tx,
                 now,
-                EventKind::WorkflowRunFinished,
-                AggregateType::WorkflowRun,
-                &proof.run.id,
+                &run_id,
+                &proof.run.name,
+                terminal,
                 None,
-                json!({
-                    "node_id": node_id,
-                    "run_id": proof.run.id,
-                    "workflow_name": proof.run.name,
-                    "state": "interrupted",
-                }),
+                error.as_deref(),
             )?);
+        } else if proof.runner_gone && !worker_cleanup_confirmed(proof.run.error.as_deref()) {
+            remember_runner_cleanup(tx, now, &proof.run)?;
         }
     }
     Ok(WriteOutcome::with_events((), events))
+}
+
+fn remember_runner_cleanup(tx: &Transaction<'_>, now: i64, run: &Run) -> rusqlite::Result<()> {
+    // The agent or token proof can lag the runner proof. Retain the latter
+    // before the verified OS identity can be reused by a new process.
+    tx.execute(
+        "UPDATE workflow_runs SET updated_at_ms = ?1,
+             error_json = json_set(
+                 COALESCE(error_json, json_object('code', 'cleanup_unverified',
+                                                 'detail', 'process_cleanup_unverified')),
+                 '$.worker_cleanup_confirmed', json('true'))
+         WHERE run_id = ?2 AND state = 'interrupted' AND finished_at_ms IS NULL
+           AND runner_pid IS ?3 AND runner_pgid IS ?4 AND runner_start_token IS ?5
+           AND attempt_boot_id IS ?6 AND error_json IS ?7",
+        params![
+            now,
+            run.id,
+            run.identity.pid,
+            run.identity.pgid,
+            run.identity.start_token,
+            run.boot_id,
+            run.error,
+        ],
+    )?;
+    Ok(())
 }
 
 fn stop_managed(
@@ -503,10 +604,13 @@ fn stop_managed(
     now: i64,
     run_id: &str,
     participant: &ManagedParticipant,
+    resumable: bool,
 ) -> rusqlite::Result<bool> {
     let rows = tx.execute(
         "UPDATE participants SET state = 'stopped', updated_at_ms = ?1, stopped_at_ms = ?1,
-             adapter_binding_json = json_remove(adapter_binding_json, '$.core.lifecycle_block'),
+             adapter_binding_json = json_set(
+                 json_remove(adapter_binding_json, '$.core.lifecycle_block'),
+                 '$.core.state_reason', ?8),
              runtime_pid = NULL, runtime_pgid = NULL, runtime_start_token = NULL
          WHERE participant_id = ?2 AND ephemeral_for_run_id = ?3 AND generation = ?4
            AND process_ownership = 'managed' AND state != 'stopped'
@@ -519,17 +623,30 @@ fn stop_managed(
             participant.identity.pid,
             participant.identity.pgid,
             participant.identity.start_token,
+            if resumable {
+                "workflow_interrupted"
+            } else {
+                "workflow_finished"
+            },
         ],
     )?;
     Ok(rows == 1)
 }
 
-fn finish_interrupted_run(tx: &Transaction<'_>, now: i64, run: &Run) -> rusqlite::Result<bool> {
+fn finish_run_cleanup(
+    tx: &Transaction<'_>,
+    now: i64,
+    run: &Run,
+    terminal: WorkflowRunState,
+    error: Option<&str>,
+) -> rusqlite::Result<bool> {
     let rows = tx.execute(
         "UPDATE workflow_runs SET finished_at_ms = ?1, updated_at_ms = ?1,
-             expires_at_ms = ?2, error_json = NULL
+             expires_at_ms = ?2, result_json = NULL, error_json = ?9, state = ?8,
+             runner_pid = NULL, runner_pgid = NULL, runner_start_token = NULL
          WHERE run_id = ?3 AND state = 'interrupted' AND finished_at_ms IS NULL
            AND runner_pid IS ?4 AND runner_pgid IS ?5 AND runner_start_token IS ?6
+           AND attempt_boot_id IS ?7
            AND NOT EXISTS (
                SELECT 1 FROM participants WHERE ephemeral_for_run_id = ?3
                    AND process_ownership = 'managed' AND state != 'stopped'
@@ -541,6 +658,9 @@ fn finish_interrupted_run(tx: &Transaction<'_>, now: i64, run: &Run) -> rusqlite
             run.identity.pid,
             run.identity.pgid,
             run.identity.start_token,
+            run.boot_id,
+            terminal.as_str(),
+            error,
         ],
     )?;
     Ok(rows == 1)

@@ -64,6 +64,9 @@ CREATE TABLE participant_credentials (
 CREATE INDEX idx_part_creds_participant ON participant_credentials(participant_id);
 CREATE INDEX idx_part_creds_workflow_run
     ON participant_credentials(workflow_run_id) WHERE workflow_run_id IS NOT NULL;
+CREATE UNIQUE INDEX idx_part_creds_active_workflow_run
+    ON participant_credentials(workflow_run_id)
+    WHERE principal_kind = 'workflow_run' AND revoked_at_ms IS NULL;
 CREATE INDEX idx_part_creds_expires
     ON participant_credentials(expires_at_ms) WHERE expires_at_ms IS NOT NULL;
 CREATE INDEX idx_part_creds_revoked
@@ -203,6 +206,7 @@ CREATE TABLE workflow_runs (
     entry_path          TEXT    NOT NULL,
     workspace_dir       TEXT    NOT NULL,
     initiator_actor_id  TEXT    NOT NULL,
+    origin_json         TEXT,
     params_json         TEXT    NOT NULL DEFAULT '{}',
     state               TEXT    NOT NULL CHECK (state IN (
                             'running','completed','failed','cancelled','interrupted'
@@ -212,6 +216,7 @@ CREATE TABLE workflow_runs (
     runner_pid          INTEGER,
     runner_pgid         INTEGER,
     runner_start_token  TEXT,
+    attempt_boot_id     TEXT,
     operation_id        TEXT    REFERENCES operations(operation_id) ON DELETE SET NULL,
     started_at_ms       INTEGER NOT NULL,
     updated_at_ms       INTEGER NOT NULL,
@@ -247,3 +252,4 @@ CREATE TABLE events (
 );
 CREATE INDEX idx_events_created ON events(created_at_ms);
 CREATE INDEX idx_events_kind_seq ON events(kind, seq);
+CREATE INDEX idx_events_aggregate_seq ON events(aggregate_type, aggregate_id, seq);

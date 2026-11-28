@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 
 use cooplet_protocol::{
     AuthorKind, ErrorCode, NodeId, ParticipantId, PrincipalKind, ServicePrincipalId, ServiceScope,
-    TokenId, UserId, WhoamiResponse,
+    TokenId, UserId, WhoamiResponse, WorkflowBlobCaller, WorkflowLaunchOrigin,
+    WorkflowParticipantWire,
 };
 use cooplet_storage::ReadPool;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -45,6 +46,17 @@ enum Identity {
         author_kind: AuthorKind,
         actor_key: String,
     },
+    WorkflowRun(Box<WorkflowAuthority>),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WorkflowAuthority {
+    node_id: NodeId,
+    bound: WorkflowBlobCaller,
+    participant_id: ParticipantId,
+    actor_key: String,
+    allowed_nodes: Option<BTreeSet<NodeId>>,
+    origin_grants: Option<TokenAuthority>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -63,6 +75,7 @@ impl AuthenticatedCaller {
             Identity::Service { id, .. } => id.as_str(),
             Identity::Node { id, .. } => id.as_str(),
             Identity::NodeParticipant { actor_key, .. } => actor_key,
+            Identity::WorkflowRun(authority) => &authority.actor_key,
         }
     }
 
@@ -72,6 +85,7 @@ impl AuthenticatedCaller {
             Identity::Service { participant, .. } => participant.as_ref(),
             Identity::Node { .. } => None,
             Identity::NodeParticipant { participant, .. } => Some(participant),
+            Identity::WorkflowRun(authority) => Some(&authority.participant_id),
         }
     }
 
@@ -88,6 +102,7 @@ impl AuthenticatedCaller {
     pub(crate) fn source_node_id(&self) -> Option<&NodeId> {
         match &self.identity {
             Identity::NodeParticipant { node_id, .. } => Some(node_id),
+            Identity::WorkflowRun(authority) => Some(&authority.node_id),
             _ => None,
         }
     }
@@ -117,6 +132,7 @@ impl AuthenticatedCaller {
             Identity::Service { .. } => Some(AuthorKind::Service),
             Identity::Node { .. } => None,
             Identity::NodeParticipant { author_kind, .. } => Some(author_kind),
+            Identity::WorkflowRun(_) => Some(AuthorKind::Service),
         }
     }
 
@@ -153,7 +169,10 @@ impl AuthenticatedCaller {
     }
 
     pub(crate) fn allowed_nodes(&self) -> Option<&BTreeSet<NodeId>> {
-        self.token().and_then(|token| token.nodes.as_ref())
+        match &self.identity {
+            Identity::WorkflowRun(authority) => authority.allowed_nodes.as_ref(),
+            _ => self.token().and_then(|token| token.nodes.as_ref()),
+        }
     }
 
     pub(crate) fn allows_node(&self, node_id: &NodeId) -> bool {
@@ -169,7 +188,37 @@ impl AuthenticatedCaller {
     }
 
     pub(crate) fn expires_at_ms(&self) -> Option<i64> {
-        self.token().map(|token| token.expires_at_ms)
+        match &self.identity {
+            Identity::WorkflowRun(authority) => authority.origin_grants.as_ref(),
+            _ => self.token(),
+        }
+        .map(|token| token.expires_at_ms)
+    }
+
+    pub(crate) fn token_id(&self) -> Option<&TokenId> {
+        self.token().map(|token| &token.id)
+    }
+
+    pub(crate) fn is_workflow_run(&self) -> bool {
+        matches!(self.identity, Identity::WorkflowRun(_))
+    }
+
+    pub(crate) fn workflow_origin(&self) -> Option<&WorkflowLaunchOrigin> {
+        match &self.identity {
+            Identity::WorkflowRun(authority) => authority.bound.origin.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn workflow_session(&self) -> Option<(&NodeId, u64, u64)> {
+        match &self.identity {
+            Identity::WorkflowRun(authority) => Some((
+                &authority.node_id,
+                authority.bound.generation,
+                authority.bound.session_epoch,
+            )),
+            _ => None,
+        }
     }
 
     pub(crate) fn whoami(&self) -> WhoamiResponse {
@@ -178,6 +227,7 @@ impl AuthenticatedCaller {
             Identity::Human { .. } => PrincipalKind::HumanMember,
             Identity::Service { .. } => PrincipalKind::Service,
             Identity::Node { .. } | Identity::NodeParticipant { .. } => PrincipalKind::Node,
+            Identity::WorkflowRun(_) => PrincipalKind::WorkflowRun,
         };
         WhoamiResponse {
             actor_id: self.actor_id().into(),
@@ -194,7 +244,9 @@ impl AuthenticatedCaller {
     fn token(&self) -> Option<&TokenAuthority> {
         match &self.identity {
             Identity::Human { token, .. } | Identity::Service { token, .. } => Some(token),
-            Identity::Node { .. } | Identity::NodeParticipant { .. } => None,
+            Identity::Node { .. } | Identity::NodeParticipant { .. } | Identity::WorkflowRun(_) => {
+                None
+            }
         }
     }
 }
@@ -483,6 +535,126 @@ pub(crate) fn attest_node_participant(
     })
 }
 
+pub(crate) fn attest_workflow_run(
+    conn: &Connection,
+    node_id: &NodeId,
+    caller: &WorkflowBlobCaller,
+    master: &Master,
+    now: i64,
+) -> Result<AuthenticatedCaller, HubError> {
+    caller
+        .validate()
+        .map_err(|_| invalid_workflow_attestation())?;
+    if let Some(origin) = &caller.origin {
+        let hub_id: String =
+            conn.query_row("SELECT hub_id FROM hub_meta WHERE id = 1", [], |row| {
+                row.get(0)
+            })?;
+        if origin.hub_id.as_str() != hub_id
+            || &origin.issued_node_id != node_id
+            || !master.verify_workflow_origin(origin)?
+        {
+            return Err(invalid_workflow_attestation());
+        }
+    }
+    attest_workflow_on(conn, node_id, caller, now)
+}
+
+fn attest_workflow_on(
+    conn: &Connection,
+    node_id: &NodeId,
+    caller: &WorkflowBlobCaller,
+    now: i64,
+) -> Result<AuthenticatedCaller, HubError> {
+    let participant_id = caller.run_id.system_participant();
+    let mut statement = conn.prepare_cached(
+        "SELECT p.name, json_extract(p.capabilities_json, '$.workflow_participant')
+         FROM node_participants p JOIN nodes n USING (node_id)
+         WHERE p.node_id = ?1 AND p.participant_id = ?2 AND p.kind = 'system'
+           AND p.state = 'idle' AND p.synced_epoch = ?3
+           AND n.session_epoch = ?3 AND n.generation = ?4 AND n.status = 'online'
+           AND n.revoked_at_ms IS NULL",
+    )?;
+    let (display_name, evidence): (String, Option<String>) = statement
+        .query_row(
+            params![
+                node_id.as_str(),
+                participant_id.as_str(),
+                caller.session_epoch,
+                caller.generation
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(invalid_workflow_attestation)?;
+    let fingerprint = caller
+        .origin
+        .as_ref()
+        .map(|origin| origin.roster_fingerprint())
+        .transpose()?;
+    let evidence = evidence
+        .as_deref()
+        .map(serde_json::from_str::<WorkflowParticipantWire>)
+        .transpose()?;
+    if !matches!(evidence,
+        Some(WorkflowParticipantWire::System { run_id, generation, origin_fingerprint })
+            if run_id == caller.run_id && generation == caller.attempt_generation && origin_fingerprint == fingerprint)
+    {
+        return Err(invalid_workflow_attestation());
+    }
+    let (origin_grants, allowed_nodes) = if let Some(origin) = &caller.origin {
+        let launched_by = workflow_launch_caller(conn, origin, node_id, now)?;
+        (
+            launched_by.token().cloned(),
+            launched_by.allowed_nodes().cloned(),
+        )
+    } else {
+        (None, Some(BTreeSet::from([node_id.clone()])))
+    };
+    Ok(AuthenticatedCaller {
+        identity: Identity::WorkflowRun(Box::new(WorkflowAuthority {
+            node_id: node_id.clone(),
+            bound: caller.clone(),
+            actor_key: format!("{node_id}/{participant_id}"),
+            participant_id,
+            origin_grants,
+            allowed_nodes,
+        })),
+        display_name,
+    })
+}
+
+fn workflow_launch_caller(
+    conn: &Connection,
+    origin: &WorkflowLaunchOrigin,
+    node_id: &NodeId,
+    now: i64,
+) -> Result<AuthenticatedCaller, HubError> {
+    let mut statement = conn.prepare_cached(SELECT_REVERIFY_TOKEN)?;
+    let caller = statement
+        .query_row(
+            params![origin.token_id.as_str(), origin.principal_id],
+            TokenRow::read,
+        )
+        .optional()?
+        .ok_or_else(invalid_workflow_attestation)?
+        .authorize(now)?;
+    caller.require_scope(ServiceScope::Manage)?;
+    if caller.participant_id() != origin.mailbox_participant_id.as_ref()
+        || !caller.allows_node(node_id)
+    {
+        return Err(invalid_workflow_attestation());
+    }
+    Ok(caller)
+}
+
+fn invalid_workflow_attestation() -> HubError {
+    HubError::new(
+        ErrorCode::Forbidden,
+        "The node cannot attest this workflow run.",
+    )
+}
+
 fn authenticate_on(
     conn: &Connection,
     master: &Master,
@@ -566,6 +738,9 @@ fn reverify_on(conn: &Connection, caller: &AuthenticatedCaller, now: i64) -> Res
         } => {
             let session = epoch.map(|epoch| (*generation, epoch));
             attest_node_participant(conn, node_id, participant, session)?
+        }
+        Identity::WorkflowRun(authority) => {
+            attest_workflow_on(conn, &authority.node_id, &authority.bound, now)?
         }
     };
     let stale_attestation = matches!(

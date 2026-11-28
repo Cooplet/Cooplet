@@ -41,6 +41,7 @@ use cooplet_node::{
 };
 
 mod threads;
+mod workflow;
 
 type CliResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -81,6 +82,11 @@ enum TopCommand {
     Thread {
         #[command(subcommand)]
         command: threads::ThreadCommand,
+    },
+    /// Initialize, run or manage a project workflow
+    Workflow {
+        #[command(subcommand)]
+        command: workflow::WorkflowCommand,
     },
     /// Send a direct message
     Message {
@@ -269,6 +275,7 @@ async fn run_local(command: TopCommand, dir: &Path) -> CliResult {
         }
         TopCommand::Blob { command } => run_blob(command, dir).await,
         TopCommand::Thread { command } => threads::run(dir, command).await,
+        TopCommand::Workflow { command } => workflow::run(dir, command).await,
         TopCommand::Message { command } => run_message(command, dir).await,
         TopCommand::Openapi => Err(io::Error::other("Unexpected local command").into()),
     }

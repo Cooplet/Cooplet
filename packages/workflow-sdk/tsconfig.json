@@ -4,6 +4,9 @@
   "exclude": ["src/**/*.test.ts"],
   "compilerOptions": {
     "strict": true,
-    "erasableSyntaxOnly": true
+    "erasableSyntaxOnly": true,
+    "types": ["node"],
+    "declarationMap": false,
+    "sourceMap": false
   }
 }

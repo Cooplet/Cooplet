@@ -518,6 +518,7 @@ mod tests {
         delivery::DeliveryService,
         http::Tasks,
         operations::OperationBook,
+        workflows::lifecycle::{WorkflowConfig, WorkflowService},
     };
 
     type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -780,6 +781,18 @@ mod tests {
             operations.clone(),
         )?;
         let (shutdown, _) = watch::channel(false);
+        let workflows = Arc::new(WorkflowService::new(
+            open.auth.clone(),
+            reads.clone(),
+            operations.clone(),
+            agents.clone(),
+            WorkflowConfig {
+                state_dir: open.state_dir.clone(),
+                workspace_dir: open.workspace_dir.clone(),
+                endpoint: open.operator.address()?.into(),
+            },
+            shutdown.clone(),
+        ));
         let state = NodeState {
             info: open.info.clone(),
             db: db.clone(),
@@ -792,7 +805,9 @@ mod tests {
             delivery: delivery.clone(),
             bridge: Arc::new(NodeBridge::default()),
             shutdown,
+            workflows,
             tasks: Arc::new(Tasks::default()),
+            ask_watchers: Default::default(),
         };
 
         let created = agents

@@ -55,6 +55,60 @@ fn problem(result: std::result::Result<Value, ClientError>, expected: ErrorCode)
     assert!(matches!(result, Err(ClientError::Problem(error)) if error.code == expected));
 }
 
+#[test]
+fn a_workflow_token_authenticates_only_its_registered_attempt() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch(crate::storage::MIGRATIONS[0].sql)?;
+    let auth = Auth::new([7; 32], NodeId::generate()?);
+    let run_id = RunId::generate()?;
+    conn.execute(
+        "INSERT INTO workflow_runs(run_id, workflow_name, entry_path, workspace_dir,
+            initiator_actor_id, state, started_at_ms, updated_at_ms, expires_at_ms)
+         VALUES (?1, 'sample', '/example/main.ts', '/example', 'operator', 'running', 0, 0, 100)",
+        [run_id.as_str()],
+    )?;
+    let original = WorkflowCredential::new()?;
+    auth.insert_workflow_credential(&conn, &original, &run_id, 1)?;
+    assert!(auth.lookup(&conn, &original.secret, 2)?.is_none());
+    conn.execute(
+        "UPDATE workflow_runs SET runner_pid=7, runner_pgid=7, runner_start_token='attempt'
+         WHERE run_id=?1",
+        [run_id.as_str()],
+    )?;
+    let principal = auth
+        .lookup(&conn, &original.secret, 2)?
+        .ok_or("Token wasn't authorized")?;
+    assert_eq!(principal.kind(), PrincipalKind::WorkflowRun);
+    assert_eq!(principal.actor_id(), run_id.as_str());
+    assert_eq!(principal.identity.participant_id, None);
+    assert!(!principal.can_read_all());
+    assert!(!principal.can_manage());
+    assert!(!principal.can_collaborate());
+    let access = principal.workflow_access(&run_id)?;
+    assert!(principal.workflow_access(&RunId::generate()?).is_err());
+    access.require_active(&conn, 2)?;
+    conn.execute(
+        "UPDATE participant_credentials SET revoked_at_ms=3 WHERE token_id=?1",
+        [original.id.as_str()],
+    )?;
+    let resumed = WorkflowCredential::new()?;
+    auth.insert_workflow_credential(&conn, &resumed, &run_id, 3)?;
+    assert!(access.require_active(&conn, 4).is_err());
+    assert!(auth.lookup(&conn, &original.secret, 4)?.is_none());
+    assert_eq!(
+        auth.lookup(&conn, &resumed.secret, 4)?
+            .ok_or("Resume token wasn't authorized")?
+            .token_id,
+        resumed.id,
+    );
+    conn.execute(
+        "UPDATE participant_credentials SET actor_id='another-run' WHERE token_id=?1",
+        [resumed.id.as_str()],
+    )?;
+    assert!(auth.lookup(&conn, &resumed.secret, 5)?.is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn delegated_bearers_obey_http_scope_and_operator_only_shutdown() -> TestResult {
     let root = Scratch(PrivateFs::ensure_private_dir(

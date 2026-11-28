@@ -1,16 +1,19 @@
 use std::sync::{
-    Arc, Mutex, Weak,
+    Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
-use cooplet_protocol::{ParticipantId, ParticipantState};
+use cooplet_protocol::{OperationId, ParticipantId, ParticipantState};
 use cooplet_storage::{StorageError, WriteOutcome};
 use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
 use crate::now_ms;
-use crate::workflows::{TurnCompletion, on_turn_completed};
+use crate::{
+    operations::OperationBook,
+    workflows::agents::{TurnCompletion, on_turn_completed},
+};
 
 use super::{
     QueueWakeup, Service, lock,
@@ -40,6 +43,7 @@ pub struct LiveSession {
     state: Mutex<SessionState>,
     wakeup: Option<QueueWakeup>,
     disconnected: watch::Sender<()>,
+    workflow_operations: OnceLock<OperationBook>,
 }
 
 struct SessionState {
@@ -91,16 +95,15 @@ impl DeferredTurnCompletion {
         &'a self,
         participant_id: &'a ParticipantId,
         generation: u64,
-    ) -> TurnCompletion<'a> {
-        TurnCompletion {
+    ) -> Option<TurnCompletion<'a>> {
+        Some(TurnCompletion {
             participant_id,
             generation,
-            native_turn_id: self.native_turn_id.as_deref(),
-            operation_key: self.operation_key.as_deref(),
+            operation_key: self.operation_key.as_deref()?,
             status: self.status,
             text: &self.text,
             structured: self.structured.as_ref(),
-        }
+        })
     }
 }
 
@@ -157,7 +160,7 @@ impl Run {
                 expected == actual && key.is_none_or(|key| key == self.operation_key)
             }
             (_, _, Some(key)) => key == self.operation_key,
-            (None, None, None) => true,
+            (None, None, None) => OperationId::parse(&self.operation_key).is_err(),
             _ => false,
         }
     }
@@ -216,6 +219,24 @@ impl LiveSession {
                 phase: Phase::Open,
             }),
             disconnected: watch::channel(()).0,
+            workflow_operations: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn set_workflow_operations(&self, operations: OperationBook) {
+        let _ = self.workflow_operations.set(operations);
+    }
+
+    pub(crate) fn workflow_disconnect(&self) -> watch::Receiver<()> {
+        self.event_stop()
+    }
+
+    async fn workflow_complete(&self, completion: DeferredTurnCompletion) {
+        if let (Some(operations), Some(event)) = (
+            self.workflow_operations.get(),
+            completion.as_turn_completion(&self.id, self.generation),
+        ) {
+            on_turn_completed(operations, event).await;
         }
     }
 
@@ -344,17 +365,16 @@ impl LiveSession {
                 }
             }
             Phase::Running(run) => {
-                if let (
-                    Some(completion),
-                    SlotEvent::Completed {
-                        turn_id,
-                        operation_key,
-                    },
-                ) = (&mut completion, &event)
-                    && completion.operation_key.is_none()
-                    && run.matches_completion(turn_id.as_deref(), operation_key.as_deref())
-                {
-                    completion.operation_key = Some(run.operation_key.clone());
+                if OperationId::parse(&run.operation_key).is_ok() {
+                    completion = completion.filter(|completion| {
+                        run.matches_completion(
+                            completion.native_turn_id.as_deref(),
+                            completion.operation_key.as_deref(),
+                        )
+                    });
+                }
+                if let Some(completion) = &mut completion {
+                    run.correlate_completion(completion);
                 }
                 if run.apply(event) {
                     state.phase = Phase::Open;
@@ -471,8 +491,14 @@ impl SubmitSlot {
                 return Ok(SubmitOutcome::Expired);
             }
             started.store(true, Ordering::Relaxed);
+            let timeout = if OperationId::parse(&request.operation_key).is_ok() {
+                std::time::Duration::from_millis(admission.remaining_ms().unwrap_or(0))
+                    .min(SUBMIT_ACK_TIMEOUT)
+            } else {
+                SUBMIT_ACK_TIMEOUT
+            };
             tokio::time::timeout(
-                SUBMIT_ACK_TIMEOUT,
+                timeout,
                 self.live.adapter.submit_turn(&self.live.handle, request),
             )
             .await
@@ -520,6 +546,9 @@ impl SubmitSlot {
                         })
                         .collect()
                 }
+                (Some(submission), SubmitOutcome::Unknown(_)) => {
+                    explicitly_confirmed(submission.early_completions, &submission.operation_key)
+                }
                 _ => Vec::new(),
             };
             return FinishPlan {
@@ -554,8 +583,12 @@ impl SubmitSlot {
         match outcome {
             SubmitOutcome::Accepted { native_turn_id } => {
                 let mut run = Run::new(operation_key, native_turn_id.clone());
-                for completion in &mut early_completions {
-                    run.correlate_completion(completion);
+                if OperationId::parse(&run.operation_key).is_ok() {
+                    early_completions.retain_mut(|completion| run.correlate_completion(completion));
+                } else {
+                    for completion in &mut early_completions {
+                        run.correlate_completion(completion);
+                    }
                 }
                 let mut opens = false;
                 for event in early_events {
@@ -577,7 +610,7 @@ impl SubmitSlot {
                 state.current = ParticipantState::Unknown;
                 state.phase = Phase::Fenced(None);
                 FinishPlan {
-                    deferred: Vec::new(),
+                    deferred: explicitly_confirmed(early_completions, &operation_key),
                     disconnect: true,
                 }
             }
@@ -620,16 +653,26 @@ impl SubmitSlot {
 
     pub async fn finish(mut self, outcome: &SubmitOutcome, approval_current: bool) {
         let plan = self.apply_finish(outcome, approval_current);
+        for completion in plan.deferred {
+            self.live.workflow_complete(completion).await;
+        }
         if plan.disconnect {
             self.live.disconnected.send_replace(());
-            return;
+        } else {
+            self.live.wake_if_idle();
         }
-        for completion in plan.deferred {
-            on_turn_completed(completion.as_turn_completion(&self.live.id, self.live.generation))
-                .await;
-        }
-        self.live.wake_if_idle();
     }
+}
+
+fn explicitly_confirmed(
+    mut completions: Vec<DeferredTurnCompletion>,
+    key: &str,
+) -> Vec<DeferredTurnCompletion> {
+    if OperationId::parse(key).is_err() {
+        return Vec::new();
+    }
+    completions.retain(|completion| completion.operation_key.as_deref() == Some(key));
+    completions
 }
 
 impl Drop for SubmitSlot {
@@ -766,7 +809,7 @@ pub(super) async fn run_events(
         if let Some(completion) = recorded.immediate_completion
             && live.state() != ParticipantState::Unknown
         {
-            on_turn_completed(completion.as_turn_completion(&live.id, live.generation)).await;
+            live.workflow_complete(completion).await;
         }
         live.wake_if_idle();
     }

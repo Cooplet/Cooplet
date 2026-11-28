@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023", "DOM"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "types": [],
+    "paths": { "@cooplet/workflow": ["./bundle/index.d.ts"] }
+  },
+  "include": ["../../.cooplet/workflows/**/*.ts"]
+}

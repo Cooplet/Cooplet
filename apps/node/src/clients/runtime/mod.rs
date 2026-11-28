@@ -30,6 +30,7 @@ pub use approvals::ApprovalResponse;
 #[cfg(test)]
 pub(crate) use lifecycle::ACTIVE_NAME_EXISTS_QUERY;
 pub use lifecycle::{AgentResponse, CreateAgentRequest};
+pub(crate) use lifecycle::{WorkflowOpenRequest, WorkflowOpenResult};
 pub use participants::{ParticipantPage, ParticipantView};
 pub use sessions::{LiveSession, SlotDenial, SubmitSlot};
 pub use state::apply_submit_outcome;
@@ -77,6 +78,7 @@ struct Service {
     #[cfg(target_os = "linux")]
     exit_monitor: processes::ExitMonitor,
     stopping: watch::Sender<bool>,
+    mutations_changed: watch::Sender<()>,
     queue_wakeup: OnceLock<QueueWakeup>,
 }
 
@@ -124,6 +126,7 @@ impl AgentService {
             #[cfg(target_os = "linux")]
             exit_monitor: processes::ExitMonitor::default(),
             stopping: watch::channel(false).0,
+            mutations_changed: watch::channel(()).0,
             queue_wakeup: OnceLock::new(),
         }))
     }
@@ -196,6 +199,7 @@ struct MutationLease {
 impl Drop for MutationLease {
     fn drop(&mut self) {
         lock(&self.service.0.sessions).mutations.remove(&self.id);
+        self.service.0.mutations_changed.send_replace(());
     }
 }
 

@@ -160,6 +160,23 @@ define_id!(TokenId, "tok_");
 define_id!(HubId, "hub_");
 define_id!(RequestId, "req_");
 
+impl RunId {
+    pub fn from_operation(operation_id: &OperationId) -> Self {
+        Self(format!("run_{}", &operation_id.as_str()[3..]))
+    }
+
+    pub fn system_participant(&self) -> ParticipantId {
+        ParticipantId(format!("part_{}", &self.as_str()[4..]))
+    }
+}
+
+impl ParticipantId {
+    /// Computes the candidate run ID. The caller must verify the participant's kind and origin.
+    pub fn workflow_run_id(&self) -> RunId {
+        RunId(format!("run_{}", &self.as_str()[5..]))
+    }
+}
+
 crate::wire::wire_string_enum! {
     pub enum SourceKind {
         Node => "node",

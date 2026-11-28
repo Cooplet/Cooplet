@@ -10,7 +10,8 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use cooplet_protocol::{
-    AttachmentRef, ParticipantId, validate_attachment_name, validate_media_type, validate_sha256,
+    AttachmentRef, ParticipantId, WorkflowBlobCaller, validate_attachment_name,
+    validate_media_type, validate_sha256,
 };
 use futures_util::stream;
 use http::{
@@ -27,7 +28,7 @@ use tokio::{
 use super::{check_digest, checked_blob_size};
 use crate::{
     ClientError, CoopletClient, X_COOPLET_FILENAME, X_COOPLET_PARTICIPANT, X_COOPLET_SHA256,
-    client::timeout, error::read_bounded,
+    X_COOPLET_WORKFLOW, client::timeout, error::read_bounded,
 };
 
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -82,7 +83,37 @@ impl CoopletClient {
                 "Hub upload options require a pinned Hub",
             ));
         }
-        self.upload_on_route("/v1/blobs", spec, reader).await
+        self.upload_on_route("/v1/blobs", spec, None, reader).await
+    }
+
+    /// Stream a machine upload attributed to a run in its active Hub session.
+    pub async fn upload_workflow_blob<R: AsyncRead + Unpin>(
+        &self,
+        caller: &WorkflowBlobCaller,
+        spec: BlobUploadSpec,
+        reader: R,
+    ) -> Result<AttachmentRef, ClientError> {
+        if self.expected_hub().is_none()
+            || spec.idempotency_key.is_none()
+            || spec.content_length.is_none()
+            || spec.expected_sha256.is_none()
+            || spec.participant_id.is_some()
+        {
+            return Err(ClientError::invalid("invalid workflow upload options"));
+        }
+        caller
+            .validate()
+            .map_err(|_| ClientError::invalid("invalid workflow upload attribution"))?;
+        let attribution = serde_json::to_string(caller)
+            .map_err(|_| ClientError::invalid("invalid workflow upload attribution"))?;
+        let (_, outcome) = self
+            .upload_on_route("/v1/blobs", spec, Some(attribution), reader)
+            .await?;
+        Ok(match outcome {
+            BlobUploadOutcome::VerifiedLocal(receipt)
+            | BlobUploadOutcome::CompleteWithHubDigest(receipt)
+            | BlobUploadOutcome::AcknowledgedWithoutLocalVerification(receipt) => receipt,
+        })
     }
 
     /// Stream an upload through the loopback Node, preserving Hub receipt verification.
@@ -97,7 +128,7 @@ impl CoopletClient {
         {
             return Err(ClientError::invalid("invalid Node relay upload options"));
         }
-        self.upload_on_route("/v1/bridge/blobs", spec, reader)
+        self.upload_on_route("/v1/bridge/blobs", spec, None, reader)
             .await
             .map(|(_, outcome)| outcome)
     }
@@ -106,6 +137,7 @@ impl CoopletClient {
         &self,
         path: &str,
         spec: BlobUploadSpec,
+        attribution: Option<String>,
         mut reader: R,
     ) -> Result<(StatusCode, BlobUploadOutcome), ClientError> {
         let url = self.url(path, &[])?;
@@ -124,6 +156,9 @@ impl CoopletClient {
         }
         if let Some(participant_id) = spec.participant_id.as_ref() {
             request = request.header(X_COOPLET_PARTICIPANT, participant_id.as_str());
+        }
+        if let Some(attribution) = attribution {
+            request = request.header(X_COOPLET_WORKFLOW, attribution);
         }
 
         let (response, stats) = if spec.content_length == Some(0) {

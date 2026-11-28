@@ -12,6 +12,7 @@ use cooplet_storage::{DbActor, ReadPool, StorageError, WriteError, WriteFailure,
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use tokio::sync::broadcast;
 
 use crate::{
     error::{NodeError, Result},
@@ -65,6 +66,7 @@ pub struct OperationBook {
     db: DbActor,
     reads: ReadPool,
     active: Arc<Mutex<ActiveOperations>>,
+    workflow_completions: broadcast::Sender<OperationId>,
 }
 
 #[derive(Clone)]
@@ -129,6 +131,7 @@ impl OperationBook {
             db,
             reads,
             active: Arc::default(),
+            workflow_completions: broadcast::channel(256).0,
         }
     }
 
@@ -141,6 +144,50 @@ impl OperationBook {
     ) -> Result<OperationGuard> {
         let hash = canonical_sha256(request).map_err(NodeError::internal)?;
         self.guard_with_hash(actor_id, key, kind, Some(hash), None)
+    }
+
+    /// Prepare an operation whose reservation and replay are serialized by the
+    /// writer transaction. Concurrent callers may attach to the same receipt.
+    pub(crate) fn prepare(
+        &self,
+        actor_id: &str,
+        key: &str,
+        kind: &'static str,
+        request: &(impl Serialize + ?Sized),
+    ) -> Result<Operation> {
+        validate_idempotency_key(key)
+            .map_err(|_| NodeError::new(ErrorCode::InvalidRequest, "Invalid Idempotency-Key"))?;
+        Ok(Operation {
+            id: OperationId::generate()?,
+            actor_id: actor_id.into(),
+            key: key.into(),
+            kind,
+            hash: canonical_sha256(request).map_err(NodeError::internal)?,
+            bridge_origin: None,
+        })
+    }
+
+    pub(crate) fn subscribe_workflow_completions(&self) -> broadcast::Receiver<OperationId> {
+        self.workflow_completions.subscribe()
+    }
+
+    pub(crate) fn notify_workflow_completion(&self, operation: OperationId) {
+        let _ = self.workflow_completions.send(operation);
+    }
+
+    pub(crate) async fn workflow_turn_is_settled(&self, id: &OperationId) -> Result<bool> {
+        let id = id.clone();
+        Ok(self
+            .reads
+            .read(move |conn| {
+                Ok(conn.query_row(
+                "SELECT state != 'in_progress' OR result_json IS NOT NULL OR error_json IS NOT NULL
+                 FROM operations WHERE operation_id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )?)
+            })
+            .await?)
     }
 
     pub(crate) fn guard_delegated(

@@ -6,6 +6,7 @@ mod reconcile;
 mod rpc;
 #[cfg(test)]
 mod tests;
+mod workflow_questions;
 
 use std::{
     sync::{
@@ -18,7 +19,7 @@ use std::{
 use cooplet_protocol::{
     ApprovalDecision, AuthorKind, BridgeCommand, CommandReqPayload, DeliveryMode, DeliveryState,
     ErrorCode, MessageId, NodeId, OperationId, ParticipantId, RunId, ServiceScope,
-    canonical_sha256, validate_idempotency_key,
+    WorkflowLaunchOrigin, canonical_sha256, validate_idempotency_key,
 };
 use cooplet_storage::{StorageError, WriteFailure, WriteOutcome};
 use http::StatusCode;
@@ -175,15 +176,35 @@ pub(crate) async fn run_workflow(
     key: &str,
     request: RunWorkflowRequest,
 ) -> Result<CommandReceipt, HubError> {
+    caller.require_scope(ServiceScope::Manage)?;
+    let id = OperationId::generate()?;
+    let node = request.target_node_id;
+    let mut origin = WorkflowLaunchOrigin {
+        hub_id: state.meta.hub_id.clone(),
+        issued_node_id: node.clone(),
+        op_id: id.clone(),
+        run_id: RunId::from_operation(&id),
+        principal_id: caller.actor_id().to_owned(),
+        token_id: caller.token_id().cloned().ok_or_else(|| {
+            HubError::new(
+                ErrorCode::Forbidden,
+                "A workflow launch requires a bearer token.",
+            )
+        })?,
+        mailbox_participant_id: caller.participant_id().cloned(),
+        auth_tag: String::new(),
+    };
+    state.master.sign_workflow_origin(&mut origin)?;
     control(
         state,
         caller,
         key,
-        request.target_node_id,
+        node,
         BridgeCommand::RunWorkflow {
             workflow_name: request.workflow_name,
             workspace_dir: request.workspace_dir,
             params: serde_json::Value::Object(request.params),
+            origin: Box::new(origin),
         },
     )
     .await
@@ -298,6 +319,7 @@ impl Kind {
     fn admission_budget_ms(self) -> u64 {
         match self {
             Self::CreateAgent | Self::RunWorkflow => 30_000,
+            Self::CancelWorkflow => 7_000,
             _ => 5_000,
         }
     }
@@ -330,6 +352,19 @@ impl Action {
         let kind = kind.as_str();
         match self {
             Self::Control { node, command } => {
+                if let BridgeCommand::RunWorkflow {
+                    workflow_name,
+                    workspace_dir,
+                    params,
+                    ..
+                } = command.as_ref()
+                {
+                    return Ok(canonical_sha256(&Fingerprint {
+                        kind,
+                        path_target_ids: &[],
+                        normalized_body: (node, workflow_name, workspace_dir, params),
+                    })?);
+                }
                 let path_target_id = match command.as_ref() {
                     BridgeCommand::StopAgent { participant_id, .. }
                     | BridgeCommand::RespondApproval { participant_id, .. } => {
@@ -417,6 +452,7 @@ impl Request {
                 }
                 Ok(Target {
                     notify: Some(node.clone()),
+                    workflow_answer_node: None,
                     required_nodes: vec![node.clone()],
                     attachment_node: None,
                     attachment_peer: None,
@@ -524,6 +560,7 @@ impl ReceiptContext<'_> {
 
 struct Target {
     notify: Option<NodeId>,
+    workflow_answer_node: Option<NodeId>,
     required_nodes: Vec<NodeId>,
     attachment_node: Option<NodeId>,
     attachment_peer: Option<NodeId>,
@@ -610,8 +647,16 @@ async fn execute_inner(
     )?;
     validate_idempotency_key(key).map_err(|error| HubError::invalid(error.to_string()))?;
     let kind = action.kind()?;
+    let id = match &action {
+        Action::Control { command, .. }
+            if let BridgeCommand::RunWorkflow { origin, .. } = command.as_ref() =>
+        {
+            origin.op_id.clone()
+        }
+        _ => OperationId::generate()?,
+    };
     let request = Arc::new(Request {
-        id: OperationId::generate()?,
+        id,
         key: key.into(),
         fingerprint: action.fingerprint(kind)?,
         kind,
@@ -711,7 +756,7 @@ fn reserve_error(error: ReserveError) -> HubError {
 }
 
 enum Accepted {
-    Done(Success),
+    Done(Success, Option<workflow_questions::AnswerHint>),
     Dispatch(Target),
 }
 
@@ -732,7 +777,12 @@ async fn deliver_owned(
         .as_ref()
         .map(|reservation| (reservation.node.clone(), reservation.permit.session()));
     match accept_request(state, request.clone(), reserved).await {
-        Ok(Accepted::Done(reply)) => Ok(reply),
+        Ok(Accepted::Done(reply, hint)) => {
+            if let Some(hint) = hint {
+                hint.notify(state);
+            }
+            Ok(reply)
+        }
         Ok(Accepted::Dispatch(target)) => {
             let response = match reservation {
                 Some(reservation) => reservation.permit.submit(request.payload()).await,
@@ -746,7 +796,14 @@ async fn deliver_owned(
         )) => {
             // A failed acknowledgement cannot authorize the first bridge send.
             drop(reservation);
-            recover_acceptance(state, request, client).await
+            let result = recover_acceptance(state, request.clone(), client).await;
+            if result.is_ok()
+                && request.is_answer()
+                && let Some(question) = request.in_reply_to()
+            {
+                workflow_questions::notify_recovered_answer(state, question.clone()).await;
+            }
+            result
         }
         Err(error) => Err(error.into()),
     }
@@ -764,7 +821,7 @@ async fn accept_request(
         .write(move |tx| {
             let now = wall_clock();
             if let Some(reply) = authorized_replay(tx, &request, now)? {
-                return Ok(WriteOutcome::new(Accepted::Done(reply)));
+                return Ok(WriteOutcome::new(Accepted::Done(reply, None)));
             }
             let target = request.preflight(tx, now)?;
             let can_dispatch = if let Some((node, session)) = &reserved
@@ -785,7 +842,9 @@ async fn accept_request(
             }
             let local = if can_dispatch {
                 None
-            } else if request.action.target_node().is_some() {
+            } else if request.action.target_node().is_some()
+                && target.workflow_answer_node.is_none()
+            {
                 Some(request.message_reply(DeliveryState::Unavailable)?)
             } else {
                 Some(request.message_reply(DeliveryState::Delivered)?)
@@ -821,7 +880,16 @@ async fn accept_request(
             };
             Ok::<_, cooplet_storage::WriteError<HubError>>(WriteOutcome::with_events(
                 match local {
-                    Some(reply) => Accepted::Done(reply),
+                    Some(reply) => Accepted::Done(
+                        reply,
+                        target
+                            .workflow_answer_node
+                            .zip(request.in_reply_to().cloned())
+                            .map(|(node_id, question_id)| workflow_questions::AnswerHint {
+                                node_id,
+                                question_id,
+                            }),
+                    ),
                     None => Accepted::Dispatch(target),
                 },
                 events,

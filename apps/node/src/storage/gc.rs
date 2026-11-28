@@ -192,7 +192,6 @@ const STOPPED_PARTICIPANTS: &str = "SELECT p.rowid FROM participants AS p
       AND NOT EXISTS (
           SELECT 1 FROM workflow_runs AS r
           WHERE r.run_id = p.ephemeral_for_run_id AND r.state IN ('running', 'interrupted')
-            AND r.finished_at_ms IS NULL
       )
     ORDER BY p.stopped_at_ms LIMIT ?2";
 const EXPIRED_CREDENTIALS: &str = "SELECT rowid FROM participant_credentials
@@ -200,10 +199,16 @@ const EXPIRED_CREDENTIALS: &str = "SELECT rowid FROM participant_credentials
 const REVOKED_CREDENTIALS: &str = "SELECT rowid FROM participant_credentials
     WHERE revoked_at_ms IS NOT NULL AND revoked_at_ms <= ?1 ORDER BY revoked_at_ms LIMIT ?2";
 const EXPIRED_OPERATIONS: &str = "SELECT o.rowid FROM operations AS o
-    WHERE o.expires_at_ms <= ?1 AND o.state NOT IN ('accepted', 'in_progress')
+    WHERE o.expires_at_ms <= ?1
+      AND (o.state NOT IN ('accepted', 'in_progress') OR o.kind LIKE 'workflow.%')
       AND NOT EXISTS (
           SELECT 1 FROM workflow_runs AS r
           WHERE r.run_id = o.actor_id AND r.state IN ('running', 'interrupted')
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM workflow_runs AS r
+          WHERE r.operation_id = o.operation_id
+             OR (o.kind IN ('workflow.resume', 'workflow.cancel') AND r.run_id = o.resource_id)
       )
     ORDER BY o.expires_at_ms LIMIT ?2";
 const EXPIRED_MESSAGES: &str = "SELECT m.rowid FROM messages AS m
@@ -313,6 +318,18 @@ impl Category {
                 select,
                 retention_ms,
             } => {
+                if table == "workflow_runs" {
+                    tx.execute(
+                        &format!(
+                            "DELETE FROM participants WHERE kind = 'system'
+                             AND participant_id IN (
+                                 SELECT 'part_' || substr(run_id, 5)
+                                 FROM workflow_runs WHERE rowid IN ({select})
+                             )"
+                        ),
+                        params![now.saturating_sub(retention_ms), limit],
+                    )?;
+                }
                 let sql = format!("DELETE FROM {table} WHERE rowid IN ({select})");
                 let deleted = tx
                     .prepare_cached(&sql)?
@@ -357,6 +374,9 @@ pub(super) fn expire_queued(
     expired
         .into_iter()
         .map(|(_, id)| {
+            if let Some(notice) = crate::workflows::agents::expire_workflow_message(tx, now, &id)? {
+                return Ok(notice);
+            }
             tx.execute(
                 "UPDATE messages SET delivery_state = 'expired', delivery_detail = ?1 WHERE message_id = ?2",
                 params![QUEUE_EXPIRED_DETAIL, id],

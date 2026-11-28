@@ -71,6 +71,11 @@ pub(crate) trait BridgeRegistry: Send + Sync {
         false
     }
 
+    fn workflow_session_current(&self, node_id: &NodeId, generation: u64, epoch: u64) -> bool {
+        self.live()
+            .is_some_and(|live| live.workflow_session_current(node_id, generation, epoch))
+    }
+
     fn disconnect_revoked(&self, node_id: &NodeId);
 
     fn disconnect_transient(&self, _node_id: &NodeId) {}

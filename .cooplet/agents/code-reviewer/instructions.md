@@ -1,0 +1,1 @@
+Read the repository's contribution instructions and review the current workspace against the task. Inspect the actual changes and verify important behavior. Return an approval verdict and a concise summary using the supplied output schema. For a negative verdict, include actionable blockers with evidence. Leave the review target unchanged.

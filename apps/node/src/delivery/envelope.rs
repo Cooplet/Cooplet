@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use cooplet_protocol::{
     AnswerPayload, AttachmentRef, AuthorKind, ErrorCode, MessageId, QuestionPayload,
 };
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::{MessageView, model::invalid};
@@ -104,7 +104,7 @@ pub(super) struct VerifiedAttachments {
 
 impl VerifiedAttachments {
     pub(super) fn load(
-        tx: &Transaction<'_>,
+        tx: &Connection,
         attachments: &[AttachmentRef],
         actor_id: &str,
         now: i64,
@@ -181,6 +181,20 @@ impl VerifiedAttachments {
         Ok(())
     }
 
+    pub(super) fn resolve(
+        &self,
+        attachments: &[AttachmentRef],
+        blob_root: &Path,
+    ) -> Vec<ResolvedAttachment> {
+        attachments
+            .iter()
+            .zip(&self.relative_paths)
+            .map(|(attachment, relative)| {
+                ResolvedAttachment::from_path(attachment, blob_root.join(relative))
+            })
+            .collect()
+    }
+
     pub(super) fn turn_input(
         &self,
         message: &MessageView,
@@ -188,14 +202,7 @@ impl VerifiedAttachments {
         author_name: &str,
         blob_root: &Path,
     ) -> TurnInput {
-        let attachments = message
-            .attachments
-            .iter()
-            .zip(&self.relative_paths)
-            .map(|(attachment, relative)| {
-                ResolvedAttachment::from_path(attachment, blob_root.join(relative))
-            })
-            .collect();
+        let attachments = self.resolve(&message.attachments, blob_root);
         TurnInput::direct(InboundMessage {
             message_id: message.message_id.clone(),
             author: VerifiedAuthor {

@@ -141,6 +141,10 @@ impl HubConnection {
         &self.credentials.node_id
     }
 
+    pub(super) fn generation(&self) -> u64 {
+        self.credentials.generation
+    }
+
     pub fn client(&self) -> &CoopletClient {
         &self.client
     }
@@ -179,7 +183,7 @@ pub(super) struct BindingContext {
     pub(super) local_id: NodeId,
     state_dir: PathBuf,
     db: DbActor,
-    reads: ReadPool,
+    pub(super) reads: ReadPool,
 }
 
 impl BindingContext {

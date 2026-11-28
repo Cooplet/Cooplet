@@ -1,11 +1,12 @@
 use axum::body::Body;
 use cooplet_client::{
     IDEMPOTENCY_KEY, X_COOPLET_FILENAME, X_COOPLET_PARTICIPANT, X_COOPLET_SHA256,
+    X_COOPLET_WORKFLOW,
 };
 use cooplet_protocol::{
     AggregateType, AttachmentRef, BlobId, ErrorCode, EventKind, HubId, ParticipantId, ServiceScope,
-    canonical_sha256, validate_attachment_name, validate_idempotency_key, validate_media_type,
-    validate_sha256,
+    WorkflowBlobCaller, WorkflowRpcReceipt, blob_upload_request_sha256, validate_attachment_name,
+    validate_idempotency_key, validate_media_type, validate_sha256,
 };
 use cooplet_storage::{
     BlobInput, StorageError, StoredBlob, WriteError, WriteFailure, WriteOutcome,
@@ -19,7 +20,8 @@ use tokio::io::AsyncReadExt;
 
 use crate::{
     AppState,
-    auth::{AuthenticatedCaller, attest_node_participant, reverify_caller_tx},
+    auth::{AuthenticatedCaller, attest_node_participant, attest_workflow_run, reverify_caller_tx},
+    bridge::BridgeRegistry,
     error::HubError,
     storage::{
         events::{EventAudience, NewEvent, append, blob_event_data},
@@ -42,8 +44,13 @@ pub(crate) async fn upload(
     headers: &HeaderMap,
     body: Body,
 ) -> Result<(StatusCode, AttachmentRef), HubError> {
-    let attributed = match header_value(headers, X_COOPLET_PARTICIPANT.as_str())? {
-        Some(value) => {
+    let participant = header_value(headers, X_COOPLET_PARTICIPANT.as_str())?;
+    let workflow = header_value(headers, X_COOPLET_WORKFLOW.as_str())?;
+    let attributed = match (participant, workflow) {
+        (Some(_), Some(_)) => {
+            return Err(HubError::invalid("Only one upload attribution is allowed."));
+        }
+        (Some(value), None) => {
             let (node_id, _) = caller.node_bridge_identity().ok_or_else(blob_forbidden)?;
             let node_id = node_id.clone();
             let participant_id = ParticipantId::parse(value)?;
@@ -57,15 +64,52 @@ pub(crate) async fn upload(
                 .await?,
             )
         }
-        None => None,
+        (None, Some(value)) => {
+            let (node_id, generation) = caller.node_bridge_identity().ok_or_else(blob_forbidden)?;
+            let attribution: WorkflowBlobCaller = serde_json::from_str(value)
+                .map_err(|_| HubError::invalid("Invalid workflow upload attribution."))?;
+            attribution
+                .validate()
+                .map_err(|error| HubError::invalid(error.to_string()))?;
+            if generation != attribution.generation
+                || !state.bridge.workflow_session_current(
+                    node_id,
+                    generation,
+                    attribution.session_epoch,
+                )
+            {
+                return Err(blob_forbidden());
+            }
+            let node_id = node_id.clone();
+            let master = state.master.clone();
+            Some(
+                read_verified_tx_with_clock(
+                    &state.reads,
+                    caller,
+                    state.wall_clock.clone(),
+                    move |db, _, now| attest_workflow_run(db, &node_id, &attribution, &master, now),
+                )
+                .await?,
+            )
+        }
+        (None, None) => None,
     };
     let caller = attributed.as_ref().unwrap_or(caller);
+    require_live_workflow_session(&*state.bridge, caller)?;
     require_blob_scope(caller, ServiceScope::Collaborate)?;
     let request = UploadHeaders::parse(headers, state.max_blob_bytes)?;
+    if caller.is_workflow_run()
+        && (request.key.is_none() || request.length.is_none() || request.sha256.is_none())
+    {
+        return Err(HubError::invalid(
+            "A workflow upload requires a key, length, and digest.",
+        ));
+    }
     if let Some(key) = &request.key
         && let Some(receipt) = read_receipt(state, caller, key).await?
     {
         let attachment = replay(state, caller, key, &request, receipt, body).await?;
+        require_live_workflow_session(&*state.bridge, caller)?;
         return Ok((StatusCode::OK, attachment));
     }
 
@@ -79,8 +123,10 @@ pub(crate) async fn upload(
     let register = {
         let caller = caller.clone();
         let hub_id = state.meta.hub_id.clone();
+        let bridge = state.bridge.clone();
         let wall_clock = state.wall_clock.clone();
         move |tx: &Transaction<'_>, stored: &StoredBlob| {
+            require_live_workflow_session(&*bridge, &caller)?;
             register(
                 tx,
                 &caller,
@@ -114,6 +160,42 @@ pub(crate) async fn upload(
             }
         }
         Err(WriteFailure::Storage(error)) => Err(error.into()),
+    }
+}
+
+fn require_live_workflow_session(
+    bridge: &dyn BridgeRegistry,
+    caller: &AuthenticatedCaller,
+) -> Result<(), HubError> {
+    if let Some((node_id, generation, epoch)) = caller.workflow_session()
+        && !bridge.workflow_session_current(node_id, generation, epoch)
+    {
+        return Err(blob_forbidden());
+    }
+    Ok(())
+}
+
+pub(crate) fn workflow_upload_receipt(
+    conn: &Connection,
+    caller: &AuthenticatedCaller,
+    operation_key: &str,
+    kind: &str,
+    request_sha256: &str,
+    now: i64,
+) -> Result<Option<WorkflowRpcReceipt>, HubError> {
+    require_blob_scope(caller, ServiceScope::Collaborate)?;
+    if kind != BLOB_PUT {
+        return Err(HubError::invalid("Unknown workflow blob receipt kind."));
+    }
+    let Some(prior) = lookup_receipt(conn, caller, operation_key, now)? else {
+        return Ok(None);
+    };
+    if prior.request_sha256 != request_sha256 {
+        return Err(receipt_conflict());
+    }
+    match prior.outcome {
+        PriorOutcome::Succeeded(body) => Ok(Some(WorkflowRpcReceipt::BlobUpload { body })),
+        PriorOutcome::Error(error) => Err(error),
     }
 }
 
@@ -203,27 +285,13 @@ fn decode_filename(value: &str) -> Result<String, HubError> {
     Ok(name.into_owned())
 }
 
-#[derive(Serialize)]
-struct RequestDigest<'a> {
-    name: &'a str,
-    mime_type: &'a str,
-    size_bytes: u64,
-    sha256: &'a str,
-}
-
 fn receipt_hash(
     name: &str,
     mime_type: &str,
     size_bytes: u64,
     sha256: &str,
 ) -> Result<String, HubError> {
-    canonical_sha256(&RequestDigest {
-        name,
-        mime_type,
-        size_bytes,
-        sha256,
-    })
-    .map_err(HubError::internal)
+    blob_upload_request_sha256(name, mime_type, size_bytes, sha256).map_err(HubError::internal)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -413,6 +481,7 @@ fn register(
     now_ms: i64,
 ) -> Result<WriteOutcome<AttachmentRef>, WriteError<RegistrationError>> {
     reverify_caller_tx(tx, caller, now_ms)?;
+    require_blob_scope(caller, ServiceScope::Collaborate)?;
     let attachment = AttachmentRef {
         blob_id: stored.blob_id.clone(),
         name: stored.original_name.clone(),
@@ -511,11 +580,13 @@ async fn observe_registration(
     caller: &AuthenticatedCaller,
     blob_id: BlobId,
 ) -> Result<Option<AttachmentRef>, HubError> {
+    let bridge = state.bridge.clone();
     read_verified_tx_with_clock(
         &state.reads,
         caller,
         state.wall_clock.clone(),
         move |snapshot, caller, now| {
+            require_live_workflow_session(&*bridge, caller)?;
             let Some(blob) = lookup_blob(snapshot, &blob_id)? else {
                 return Ok(None);
             };

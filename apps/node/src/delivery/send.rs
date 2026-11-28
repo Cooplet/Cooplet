@@ -18,12 +18,14 @@ use super::{
         HubProjection, Recipient, check_message_frame_fields, committed_pending_answer, recipient,
         sql_error, store_message, update_delivery,
     },
-    questions::{answer_denial, answered_event, validate_reply},
+    questions::{
+        answer_denial, answered_event, finish_workflow_answer, is_workflow_question, validate_reply,
+    },
     queue::{ATTACHMENT_UNAVAILABLE, enqueue, expire_for_recipient, queue_has_room},
     relay::{HubAttachment, cache_changed, refresh_hub_attachments},
 };
 use crate::{
-    auth::Principal,
+    auth::{Principal, WorkflowAccess},
     clients::{
         InboundMessage, PendingApprovalRecord, SlotDenial, SubmitOutcome, SubmitSlot,
         SubmitTurnRequest, TurnInput, VerifiedAuthor, apply_submit_outcome,
@@ -106,9 +108,51 @@ impl DeliveryService {
                 source_node_id: None,
             },
             hub: None,
+            workflow: None,
             input,
         };
         self.send_new(&guard, attempt, None).await
+    }
+
+    pub(crate) async fn send_workflow(
+        self: &Arc<Self>,
+        access: WorkflowAccess,
+        key: &str,
+        mut input: SendMessageRequest,
+        admission: &AdmissionGuard,
+    ) -> Result<SendMessageResponse> {
+        self.ensure_accepting()?;
+        input.normalize()?;
+        let _activity = self.activity.read().await;
+        self.ensure_accepting()?;
+        let guard = self
+            .operations
+            .guard(access.run_id.as_str(), key, "message.send", &input)?;
+        let receipt = self
+            .existing_receipt(&guard.operation, false)
+            .await
+            .map_err(|error| redact_approval(error, false))?;
+        if let Some(receipt) = receipt {
+            return Ok(receipt);
+        }
+        let attempt = Attempt {
+            message_id: MessageId::generate()?,
+            operation: guard.operation.clone(),
+            can_read_all: false,
+            sender_id: access.run_id.system_participant().to_string(),
+            author: VerifiedAuthor {
+                kind: cooplet_protocol::AuthorKind::Service,
+                actor_id: access.run_id.system_participant().to_string(),
+                name: "workflow".into(),
+                source_node_id: None,
+            },
+            workflow: Some(access),
+            hub: None,
+            input,
+        };
+        self.send_new(&guard, attempt, Some(admission))
+            .await
+            .map_err(|error| redact_approval(error, false))
     }
 
     pub(crate) async fn send_delegated(
@@ -144,6 +188,7 @@ impl DeliveryService {
                 message_id: message.message_id.clone(),
                 attachments,
             }),
+            workflow: None,
             input: message.input.clone(),
         };
         let materialize = || {
@@ -524,6 +569,7 @@ impl DeliveryService {
             attachments,
             answer,
             prepared_at,
+            workflow,
         } = work;
         let (outcome, detail) = if self.ensure_accepting().is_err() {
             (
@@ -593,6 +639,7 @@ impl DeliveryService {
                 detail,
                 answer,
                 now,
+                workflow.as_ref(),
             )
             .await;
         match finished {
@@ -640,6 +687,7 @@ impl DeliveryService {
                                 Some("receipt_unconfirmed"),
                                 answer,
                                 now,
+                                workflow.as_ref(),
                             )
                             .await;
                         slot.finish(&failure, false).await;
@@ -691,11 +739,13 @@ impl DeliveryService {
         detail: Option<&'static str>,
         answer: bool,
         now: i64,
+        workflow: Option<&WorkflowAccess>,
     ) -> Result<FinishedDirect> {
         let participant = participant.clone();
         let operation = operation.clone();
         let receipt = receipt.clone();
         let outcome = outcome.clone();
+        let workflow = workflow.cloned();
         let id = receipt
             .message_id
             .clone()
@@ -735,8 +785,25 @@ impl DeliveryService {
                             .with_extension("message_id", json!(&id));
                         if receipt.delivery_state == DeliveryState::Unknown {
                             operation.unknown(tx, now, Some(&failure))?;
+                            if let Some(access) = &workflow {
+                                match access.require_active(tx, now) {
+                                    Ok(()) => crate::workflows::lifecycle::interrupt_in_tx(
+                                        tx, access, now,
+                                    )?,
+                                    Err(error) if error.code() == ErrorCode::Unauthorized => (),
+                                    Err(error) => return Err(error.into()),
+                                }
+                            }
                         } else {
                             operation.fail(tx, now, &failure)?;
+                        }
+                        if let Some(access) = &workflow {
+                            events.push(crate::workflows::publish_operation_finished(
+                                tx,
+                                &access.run_id,
+                                &operation.id,
+                                now,
+                            )?);
                         }
                         return Ok(WriteOutcome::with_events(
                             FinishedDirect {
@@ -748,6 +815,14 @@ impl DeliveryService {
                     }
                 }
                 operation.succeed(tx, now, &receipt)?;
+                if let Some(access) = &workflow {
+                    events.push(crate::workflows::publish_operation_finished(
+                        tx,
+                        &access.run_id,
+                        &operation.id,
+                        now,
+                    )?);
+                }
                 Ok(WriteOutcome::with_events(
                     FinishedDirect {
                         response: Ok(receipt.clone()),
@@ -777,6 +852,7 @@ struct DirectWork {
     attachments: Vec<AttachmentRef>,
     answer: bool,
     prepared_at: i64,
+    workflow: Option<WorkflowAccess>,
 }
 
 struct Attempt {
@@ -787,6 +863,7 @@ struct Attempt {
     can_read_all: bool,
     input: SendMessageRequest,
     hub: Option<InboundProjection>,
+    workflow: Option<WorkflowAccess>,
 }
 
 struct InboundProjection {
@@ -813,6 +890,9 @@ impl Attempt {
         live: AttemptAdmission,
         admission: Option<&AdmissionGuard>,
     ) -> std::result::Result<WriteOutcome<Prepared>, WriteError<NodeError>> {
+        if let Some(access) = &self.workflow {
+            access.require_active(tx, clock().map_err(NodeError::from)?)?;
+        }
         if let Some(previous) = replay_in_writer(tx, &self.operation, clock.as_ref(), false)? {
             return Ok(WriteOutcome::with_events(
                 Prepared::Done(previous.value),
@@ -835,10 +915,14 @@ impl Attempt {
         {
             return Err(invalid("The question expiry must be in the future").into());
         }
+        let attachment_owner = self
+            .workflow
+            .as_ref()
+            .map_or(self.sender_id.as_str(), |access| access.run_id.as_str());
         let local_attachments = self
             .hub
             .is_none()
-            .then(|| VerifiedAttachments::load(tx, &input.attachments, &self.sender_id, now))
+            .then(|| VerifiedAttachments::load(tx, &input.attachments, attachment_owner, now))
             .transpose()?;
         if let Some(hub) = &self.hub {
             refresh_hub_attachments(tx, &hub.attachments, now)?;
@@ -854,7 +938,17 @@ impl Attempt {
         if admission.is_some_and(AdmissionGuard::is_expired) {
             return Err(admission_expired().into());
         }
-        let mut state = self.initial_state(tx, &recipient, &live, now, &mut events)?;
+        let workflow_answer = if let (Some(_), Some(question_id)) = (&question, &input.in_reply_to)
+        {
+            is_workflow_question(tx, question_id)?
+        } else {
+            false
+        };
+        let mut state = if workflow_answer {
+            DeliveryState::Delivered
+        } else {
+            self.initial_state(tx, &recipient, &live, now, &mut events)?
+        };
         if state == DeliveryState::Queued && !queue_has_room(tx, &recipient.id)? {
             if input.answer.is_some() {
                 state = DeliveryState::Unavailable;
@@ -961,6 +1055,9 @@ impl Attempt {
                 &view.sender_id,
                 answer,
             )?);
+            if workflow_answer && let Some(event) = finish_workflow_answer(tx, id, answer, now)? {
+                events.push(event);
+            }
         }
         let turn = || -> Result<TurnInput> {
             match (&self.hub, local_attachments) {
@@ -996,6 +1093,7 @@ impl Attempt {
                 attachments: view.attachments,
                 answer: view.answer.is_some(),
                 prepared_at: now,
+                workflow: self.workflow,
             };
             return Ok(WriteOutcome::with_events(
                 Prepared::Direct(Box::new(work)),

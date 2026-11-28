@@ -8,9 +8,10 @@ use serde_json::{Map, Value};
 use crate::{
     AnswerPayload, ApprovalDecision, ApprovalWaitKind, AttachmentRef, AuthorKind, DeliveryMode,
     HubId, MessageId, NodeId, OperationId, ParticipantId, ParticipantKind, ParticipantState,
-    ProblemDetails, ProtocolError, QuestionPayload, RunId, ThreadId, ValidationError,
-    WorkflowLogLevel, WorkflowRunState, WorkflowStepStatus, domain::validate_approval_fields,
-    validate_actor_handle, validate_actor_id, validate_display_name, validate_step_key,
+    ProblemDetails, ProtocolError, QuestionPayload, RunId, ServicePrincipalId, ThreadId, TokenId,
+    UserId, ValidationError, WorkflowLogLevel, WorkflowRunState, WorkflowStepStatus,
+    domain::validate_approval_fields, validate_actor_handle, validate_actor_id,
+    validate_display_name, validate_sha256, validate_step_key,
 };
 
 mod rpc;
@@ -50,6 +51,7 @@ crate::wire::wire_string_enum! {
         NodeEvent => "node_event",
         NodeRequest => "node_request",
         NodeResponse => "node_response",
+        WorkflowAnswerHint => "workflow_answer_hint",
     }
 }
 
@@ -311,7 +313,45 @@ impl BridgePayload for CommandReqPayload {
         if self.delivery_mode == DeliveryMode::DirectNow && self.ttl_ms.is_some() {
             return Err(ValidationError("direct command queue TTL"));
         }
-        self.command.validate()
+        self.command.validate()?;
+        if let BridgeCommand::RunWorkflow { origin, .. } = &self.command
+            && (origin.op_id != self.op_id || origin.principal_id != self.actor_id)
+        {
+            return Err(ValidationError("workflow launch origin command binding"));
+        }
+        Ok(())
+    }
+}
+
+crate::wire::wire_object! {
+    #[serde(deny_unknown_fields)]
+    pub struct WorkflowLaunchOrigin {
+        pub hub_id: HubId,
+        pub issued_node_id: NodeId,
+        pub op_id: OperationId,
+        pub run_id: RunId,
+        pub principal_id: String,
+        pub token_id: TokenId,
+        pub mailbox_participant_id: Option<ParticipantId>,
+        pub auth_tag: String,
+    }
+}
+
+impl WorkflowLaunchOrigin {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.run_id != RunId::from_operation(&self.op_id)
+            || (UserId::parse(&self.principal_id).is_err()
+                && ServicePrincipalId::parse(&self.principal_id).is_err())
+            || validate_sha256(&self.auth_tag).is_err()
+        {
+            return Err(ValidationError("workflow launch origin"));
+        }
+        Ok(())
+    }
+
+    /// A roster binding for the original Hub authorization, without carrying the tag itself.
+    pub fn roster_fingerprint(&self) -> Result<String, ProtocolError> {
+        crate::canonical_sha256(&self.auth_tag)
     }
 }
 
@@ -361,6 +401,7 @@ crate::wire::wire_object! {
             workspace_dir: String,
             #[serde(default = "default_empty_object")]
             params: Value,
+            origin: Box<WorkflowLaunchOrigin>,
         },
         CancelWorkflow {
             run_id: RunId,
@@ -390,6 +431,7 @@ impl BridgeCommand {
                 workflow_name,
                 workspace_dir,
                 params,
+                origin,
             } => {
                 if workflow_name.trim().is_empty() {
                     return Err(ValidationError("workflow name"));
@@ -400,7 +442,7 @@ impl BridgeCommand {
                 if !params.is_object() {
                     return Err(ValidationError("workflow params object"));
                 }
-                Ok(())
+                origin.validate()
             }
             Self::CreateAgent { .. }
             | Self::StopAgent { .. }
@@ -657,6 +699,25 @@ impl ParticipantWire {
         if !self.capabilities.is_object() {
             return Err(ValidationError("participant capabilities object"));
         }
+        match &self.workflow {
+            Some(WorkflowParticipantWire::System {
+                run_id,
+                generation,
+                origin_fingerprint,
+            }) if self.kind == ParticipantKind::System
+                && run_id.system_participant() == self.participant_id
+                && *generation > 0
+                && self.state == ParticipantState::Idle
+                && origin_fingerprint
+                    .as_ref()
+                    .is_none_or(|hash| validate_sha256(hash).is_ok()) => {}
+            Some(WorkflowParticipantWire::Ephemeral { generation })
+                if self.kind == ParticipantKind::Agent
+                    && *generation > 0
+                    && self.state != ParticipantState::Stopped => {}
+            None => {}
+            Some(_) => return Err(ValidationError("workflow participant attestation")),
+        }
         validate_approval_fields(
             self.state,
             self.can_respond_remotely,
@@ -694,6 +755,24 @@ crate::wire::wire_object! {
         pub summary: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub can_respond_remotely: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub workflow: Option<WorkflowParticipantWire>,
+    }
+}
+
+crate::wire::wire_object! {
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum WorkflowParticipantWire {
+        System { run_id: RunId, generation: u64, origin_fingerprint: Option<String> },
+        Ephemeral { generation: u64 },
+    }
+}
+
+impl WorkflowParticipantWire {
+    pub fn generation(&self) -> u64 {
+        match self {
+            Self::System { generation, .. } | Self::Ephemeral { generation } => *generation,
+        }
     }
 }
 
@@ -783,6 +862,10 @@ crate::wire::wire_object! {
             #[serde(skip_serializing_if = "Option::is_none")]
             can_respond_remotely: Option<bool>,
         },
+        WorkflowParticipantRetired {
+            participant_id: ParticipantId,
+            generation: u64,
+        },
         WorkflowRunStarted {
             run_id: RunId,
             workflow_name: String,
@@ -819,6 +902,10 @@ impl BridgePayload for NodeEventPayload {
     fn validate(&self) -> Result<(), ValidationError> {
         match self {
             Self::ParticipantDeclared { participant } => participant.validate(),
+            Self::WorkflowParticipantRetired { generation, .. } if *generation > 0 => Ok(()),
+            Self::WorkflowParticipantRetired { .. } => {
+                Err(ValidationError("workflow participant generation"))
+            }
             Self::ParticipantStateChanged {
                 state,
                 can_respond_remotely,

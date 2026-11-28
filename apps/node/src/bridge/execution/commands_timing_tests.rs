@@ -36,6 +36,7 @@ use crate::{
     delivery::DeliveryService,
     http::NodeState,
     operations::OperationBook,
+    workflows::lifecycle::{WorkflowConfig, WorkflowService},
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -111,7 +112,7 @@ impl Fixture {
                 node_id: open.info.node_id.clone(),
                 endpoint: open.operator.address()?,
                 state_dir: open.state_dir.clone(),
-                workspace_dir: open.workspace_dir,
+                workspace_dir: open.workspace_dir.clone(),
             },
         ));
         let writer_pause = Arc::new(Mutex::<Option<WriterPause>>::new(None));
@@ -137,6 +138,19 @@ impl Fixture {
                 crate::now_ms()
             }),
         )?;
+        let shutdown = watch::channel(false).0;
+        let workflows = Arc::new(WorkflowService::new(
+            open.auth.clone(),
+            reads.clone(),
+            operations.clone(),
+            agents.clone(),
+            WorkflowConfig {
+                state_dir: open.state_dir,
+                workspace_dir: open.workspace_dir,
+                endpoint: open.operator.address()?.into(),
+            },
+            shutdown.clone(),
+        ));
         let state = NodeState {
             info: open.info,
             db,
@@ -148,8 +162,10 @@ impl Fixture {
             agents,
             delivery,
             bridge: Arc::default(),
-            shutdown: watch::channel(false).0,
+            shutdown,
+            workflows,
             tasks: Arc::default(),
+            ask_watchers: Default::default(),
         };
         Ok(Self {
             _dir: dir,

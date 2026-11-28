@@ -1,7 +1,7 @@
 use std::{io, path::Path};
 
 use cooplet_platform::{PlatformError, PrivateFs, random_bytes};
-use cooplet_protocol::{NodeId, ServicePrincipalId, TokenId};
+use cooplet_protocol::{NodeId, ServicePrincipalId, TokenId, WorkflowLaunchOrigin};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
@@ -47,6 +47,40 @@ impl Master {
             mac.update(value.as_bytes());
         }
         Ok(mac)
+    }
+
+    fn workflow_origin_mac(&self, origin: &WorkflowLaunchOrigin) -> Result<Verifier, HubError> {
+        let bytes = serde_json::to_vec(&(
+            "cooplet.workflow.origin.v1",
+            &origin.hub_id,
+            &origin.issued_node_id,
+            &origin.op_id,
+            &origin.run_id,
+            &origin.principal_id,
+            &origin.token_id,
+            &origin.mailbox_participant_id,
+        ))?;
+        let mut mac = Verifier::new_from_slice(&self.0).map_err(HubError::internal)?;
+        mac.update(&bytes);
+        Ok(mac)
+    }
+
+    pub(crate) fn sign_workflow_origin(
+        &self,
+        origin: &mut WorkflowLaunchOrigin,
+    ) -> Result<(), HubError> {
+        origin.auth_tag = format!(
+            "{:x}",
+            self.workflow_origin_mac(origin)?.finalize().into_bytes()
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_workflow_origin(
+        &self,
+        origin: &WorkflowLaunchOrigin,
+    ) -> Result<bool, HubError> {
+        Ok(verify(self.workflow_origin_mac(origin)?, &origin.auth_tag))
     }
 }
 
@@ -293,6 +327,40 @@ fn verify(mac: Verifier, stored: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workflow_origin_tag_binds_each_launch_field() -> Result<(), Box<dyn std::error::Error>> {
+        use cooplet_protocol::{HubId, OperationId, ParticipantId, RunId, UserId};
+
+        let master = Master([0; SECRET_BYTES]);
+        let op_id = OperationId::from_parts(0, [0; 10])?;
+        let mut origin = WorkflowLaunchOrigin {
+            hub_id: HubId::from_parts(0, [0; 10])?,
+            issued_node_id: NodeId::from_parts(0, [0; 10])?,
+            run_id: RunId::from_operation(&op_id),
+            op_id,
+            principal_id: UserId::from_parts(0, [0; 10])?.to_string(),
+            token_id: TokenId::from_parts(0, [0; 10])?,
+            mailbox_participant_id: None,
+            auth_tag: String::new(),
+        };
+        master.sign_workflow_origin(&mut origin)?;
+        assert_eq!(
+            origin.auth_tag,
+            "d51eeaedc3d6f3bbf03b112d729f0d3d30926bc6d42a4cbd45be45c85cf5bbcd"
+        );
+        assert!(master.verify_workflow_origin(&origin)?);
+        let mut forged = origin.clone();
+        forged.mailbox_participant_id = Some(ParticipantId::from_parts(0, [0; 10])?);
+        assert!(!master.verify_workflow_origin(&forged)?);
+        forged = origin.clone();
+        forged.issued_node_id = NodeId::from_parts(1, [0; 10])?;
+        assert!(!master.verify_workflow_origin(&forged)?);
+        forged = origin;
+        forged.token_id = TokenId::from_parts(1, [0; 10])?;
+        assert!(!master.verify_workflow_origin(&forged)?);
+        Ok(())
+    }
 
     #[test]
     fn enrollment_and_node_domains_bind_identity_and_generation()

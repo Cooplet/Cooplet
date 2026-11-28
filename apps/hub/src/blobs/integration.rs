@@ -4,9 +4,13 @@ use axum::body::to_bytes;
 use bytes::Bytes;
 use cooplet_client::{
     IDEMPOTENCY_KEY, X_COOPLET_FILENAME, X_COOPLET_PARTICIPANT, X_COOPLET_SHA256,
+    X_COOPLET_WORKFLOW,
 };
 use cooplet_platform::PrivateFs;
-use cooplet_protocol::{EventId, ParticipantId, ThreadId};
+use cooplet_protocol::{
+    EventId, ParticipantId, RunId, ThreadId, WorkflowBlobCaller, WorkflowParticipantWire,
+    WorkflowRpcReceipt, blob_upload_request_sha256,
+};
 use cooplet_storage::{StorageEngine, WriteOutcome};
 use futures_util::stream;
 use http::{HeaderMap, StatusCode};
@@ -385,6 +389,147 @@ async fn revoked_upload_cannot_register_at_eof() -> TestResult {
         })
         .await?;
     assert_eq!(rows, 0);
+    fixture.close().await
+}
+
+#[tokio::test]
+async fn workflow_blob_receipt_is_qualified_and_session_fenced_at_eof() -> TestResult {
+    use crate::bridge::{BridgeRegistry, CommandPermit, ReserveError};
+    use sha2::{Digest, Sha256};
+
+    struct TestSession(NodeId);
+    impl BridgeRegistry for TestSession {
+        fn reserve(&self, _: &NodeId) -> Result<Box<dyn CommandPermit>, ReserveError> {
+            Err(ReserveError::Offline)
+        }
+
+        fn workflow_session_current(&self, node: &NodeId, generation: u64, epoch: u64) -> bool {
+            node == &self.0 && generation == 1 && epoch == 1
+        }
+
+        fn disconnect_revoked(&self, _: &NodeId) {}
+    }
+
+    let mut fixture = Fixture::new(LIMIT).await?;
+    let (node_id, machine) = fixture.node().await?;
+    fixture.state.bridge = Arc::new(TestSession(node_id.clone()));
+    let run_id = RunId::generate()?;
+    let participant = run_id.system_participant();
+    let capabilities = serde_json::to_string(&serde_json::json!({
+        "workflow_participant": WorkflowParticipantWire::System {
+            run_id: run_id.clone(),
+            generation: 1,
+            origin_fingerprint: None,
+        }
+    }))?;
+    let seed_node = node_id.clone();
+    let seed_participant = participant.clone();
+    fixture
+        .state
+        .db
+        .write_sqlite(move |tx| {
+            tx.execute(
+                "UPDATE nodes SET session_epoch=1,status='online' WHERE node_id=?1",
+                [seed_node.as_str()],
+            )?;
+            tx.execute(
+                "INSERT INTO node_participants (node_id,participant_id,kind,name,state,
+                                            capabilities_json,synced_epoch,updated_at_ms)
+             VALUES (?1,?2,'system','Workflow','idle',?3,1,?4)",
+                params![
+                    seed_node.as_str(),
+                    seed_participant.as_str(),
+                    capabilities,
+                    now_ms()
+                ],
+            )?;
+            Ok(WriteOutcome::new(()))
+        })
+        .await?;
+    let attribution = WorkflowBlobCaller {
+        run_id,
+        attempt_generation: 1,
+        generation: 1,
+        session_epoch: 1,
+        origin: None,
+    };
+    let digest = format!("{:x}", Sha256::digest(b"one"));
+    let mut headers = upload_headers(Some("workflow-upload"));
+    headers.insert(
+        X_COOPLET_WORKFLOW,
+        HeaderValue::from_str(&serde_json::to_string(&attribution)?)?,
+    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("3"));
+    headers.insert(X_COOPLET_SHA256, HeaderValue::from_str(&digest)?);
+
+    let (status, file) = upload(&fixture.state, &machine, &headers, Body::from("one")).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let attested_node = node_id.clone();
+    let master = fixture.state.master.clone();
+    let blob_id = file.blob_id.clone();
+    let hash =
+        blob_upload_request_sha256(&file.name, &file.mime_type, file.size_bytes, &file.sha256)?;
+    let stored = fixture
+        .state
+        .reads
+        .read(move |db| {
+            let result = (|| {
+                let workflow =
+                    auth::attest_workflow_run(db, &attested_node, &attribution, &master, now_ms())?;
+                let blob = lookup_blob(db, &blob_id)?.ok_or_else(blob_not_found)?;
+                let receipt = workflow_upload_receipt(
+                    db,
+                    &workflow,
+                    "workflow-upload",
+                    BLOB_PUT,
+                    &hash,
+                    now_ms(),
+                )?;
+                Ok::<_, HubError>((blob.owner_actor_id, receipt))
+            })();
+            Ok(result)
+        })
+        .await??;
+    assert_eq!(stored.0, format!("{node_id}/{participant}"));
+    assert!(matches!(stored.1, Some(WorkflowRpcReceipt::BlobUpload { body }) if body == file));
+    let (status, existing) = upload(&fixture.state, &machine, &headers, Body::empty()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(existing, file);
+
+    let (body_started, waiting) = oneshot::channel();
+    let (body_release, continuation) = oneshot::channel();
+    let body = Body::from_stream(stream::once(async move {
+        let _ = body_started.send(());
+        let _ = continuation.await;
+        Ok::<_, std::io::Error>(Bytes::from_static(b"one"))
+    }));
+    headers.insert(
+        IDEMPOTENCY_KEY,
+        HeaderValue::from_static("after-epoch-change"),
+    );
+    let reconnect = async {
+        waiting.await?;
+        fixture
+            .state
+            .db
+            .write_sqlite(move |tx| {
+                tx.execute(
+                    "UPDATE nodes SET session_epoch=2 WHERE node_id=?1",
+                    [node_id.as_str()],
+                )?;
+                Ok(WriteOutcome::new(()))
+            })
+            .await?;
+        let _ = body_release.send(());
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    };
+    let (upload, reconnect) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(upload(&fixture.state, &machine, &headers, body), reconnect)
+    })
+    .await?;
+    reconnect?;
+    assert!(upload.is_err_and(|error| error.problem().code == ErrorCode::Forbidden));
+    assert_eq!(fixture.state.blobs.used_bytes(), 3);
     fixture.close().await
 }
 

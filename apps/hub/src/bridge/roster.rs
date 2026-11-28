@@ -286,6 +286,7 @@ mod tests {
                 action_hint: None,
                 summary: None,
                 can_respond_remotely: None,
+                workflow: None,
             }],
             ..Roster::default()
         };

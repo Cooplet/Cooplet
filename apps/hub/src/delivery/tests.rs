@@ -341,6 +341,8 @@ impl CommandPermit for FakePermit {
         payload: CommandReqPayload,
     ) -> BoxFuture<'static, Result<CommandResPayload, SubmitError>> {
         Box::pin(async move {
+            let run_resource = matches!(payload.command, BridgeCommand::RunWorkflow { .. })
+                .then(|| RunId::from_operation(&payload.op_id).to_string());
             self.0.submits.fetch_add(1, Ordering::SeqCst);
             *self.0.actor.lock().map_err(|_| SubmitError::Unknown)? = Some(payload.actor_id);
             *self
@@ -371,7 +373,8 @@ impl CommandPermit for FakePermit {
                 .resource_id
                 .lock()
                 .map_err(|_| SubmitError::Unknown)?
-                .clone();
+                .clone()
+                .or(run_resource);
             let result = self
                 .0
                 .result
@@ -1133,6 +1136,178 @@ fn answer_for(node: &NodeId, recipient: &ParticipantId, question: &MessageId) ->
 }
 
 #[tokio::test]
+async fn workflow_question_answer_is_authoritative_without_a_command_slot() -> TestResult {
+    use std::sync::atomic::AtomicI64;
+
+    use cooplet_protocol::{
+        NodeRpcResult, QuestionMode, QuestionPayload, WorkflowBlobCaller, WorkflowLaunchOrigin,
+        WorkflowParticipantWire, WorkflowQuestionDecision,
+    };
+
+    let bridge = FakeBridge::new();
+    let mut fixture = Fixture::new(bridge.clone()).await?;
+    let timestamp = now_ms();
+    let clock = Arc::new(AtomicI64::new(timestamp));
+    let clock_sample = clock.clone();
+    fixture.state.wall_clock = Arc::new(move || clock_sample.load(Ordering::SeqCst));
+    let node_id = NodeId::generate()?;
+    let op_id = OperationId::generate()?;
+    let run_id = RunId::from_operation(&op_id);
+    let system = run_id.system_participant();
+    fixture.node(&node_id, &system, "system").await?;
+    let mut origin = WorkflowLaunchOrigin {
+        hub_id: fixture.state.meta.hub_id.clone(),
+        issued_node_id: node_id.clone(),
+        op_id,
+        run_id: run_id.clone(),
+        principal_id: fixture.admin.actor_id().to_string(),
+        token_id: fixture
+            .admin
+            .token_id()
+            .ok_or("Missing admin token ID")?
+            .clone(),
+        mailbox_participant_id: fixture.admin.participant_id().cloned(),
+        auth_tag: String::new(),
+    };
+    fixture.state.master.sign_workflow_origin(&mut origin)?;
+    let evidence = json!({
+        "workflow_participant": WorkflowParticipantWire::System {
+            run_id: run_id.clone(),
+            generation: 1,
+            origin_fingerprint: Some(origin.roster_fingerprint()?),
+        },
+    });
+    let write_node = node_id.clone();
+    let write_system = system.clone();
+    fixture
+        .state
+        .db
+        .write_sqlite(move |tx| {
+            tx.execute(
+                "UPDATE node_participants SET capabilities_json = ?3
+             WHERE node_id = ?1 AND participant_id = ?2",
+                params![
+                    write_node.as_str(),
+                    write_system.as_str(),
+                    evidence.to_string()
+                ],
+            )?;
+            Ok(WriteOutcome::new(()))
+        })
+        .await?;
+    let authenticate_node = node_id.clone();
+    let master = fixture.state.master.clone();
+    let caller = fixture
+        .state
+        .reads
+        .read(move |db| {
+            Ok(crate::auth::attest_workflow_run(
+                db,
+                &authenticate_node,
+                &WorkflowBlobCaller {
+                    run_id,
+                    attempt_generation: 1,
+                    generation: 1,
+                    session_epoch: 0,
+                    origin: Some(Box::new(origin)),
+                },
+                &master,
+                timestamp,
+            ))
+        })
+        .await??;
+
+    let key = "workflow-question-stable";
+    let question = QuestionPayload {
+        prompt: "Should this ship?".into(),
+        mode: QuestionMode::Text,
+        options: Vec::new(),
+        allow_free_text: false,
+        expires_at_ms: Some(timestamp + 10),
+    };
+    let hash = canonical_sha256(&question)?;
+    let NodeRpcResult::WorkflowAsk { body } =
+        workflow_questions::send(&fixture.state, &caller, key.into(), question.clone()).await?
+    else {
+        return Err("Missing workflow question receipt".into());
+    };
+    let NodeRpcResult::WorkflowAsk { body: duplicate } =
+        workflow_questions::send(&fixture.state, &caller, key.into(), question.clone()).await?
+    else {
+        return Err("Missing replayed workflow question receipt".into());
+    };
+    assert_eq!(duplicate.message_id, body.message_id);
+    let expiry_key = "workflow-question-will-expire";
+    let expiry_hash = canonical_sha256(&question)?;
+    let NodeRpcResult::WorkflowAsk { body: expiring } =
+        workflow_questions::send(&fixture.state, &caller, expiry_key.into(), question).await?
+    else {
+        return Err("Missing unanswered workflow question".into());
+    };
+
+    let pending =
+        workflow_questions::status(&fixture.state, &caller, key.into(), hash.clone(), None).await?;
+    assert!(matches!(
+        pending,
+        NodeRpcResult::WorkflowAskStatus {
+            decision: WorkflowQuestionDecision::Pending { message_id, wait_ms: 10 }
+        } if message_id == body.message_id
+    ));
+
+    clock.store(timestamp + 9, Ordering::SeqCst);
+    let (_, answer) = send_message(
+        &fixture.state,
+        &fixture.admin,
+        "answer-workflow-question",
+        serde_json::from_value(answer_for(&node_id, &system, &body.message_id))?,
+    )
+    .await?;
+    assert_eq!(answer.delivery_state, DeliveryState::Delivered);
+    assert_eq!(bridge.shared.reserves.load(Ordering::SeqCst), 0);
+    assert_eq!(bridge.shared.submits.load(Ordering::SeqCst), 0);
+
+    clock.store(timestamp + 11, Ordering::SeqCst);
+    let known = workflow_questions::status(
+        &fixture.state,
+        &caller,
+        key.into(),
+        hash.clone(),
+        Some(body.message_id),
+    )
+    .await?;
+    assert!(matches!(
+        known,
+        NodeRpcResult::WorkflowAskStatus {
+            decision: WorkflowQuestionDecision::Answered { answer }
+        } if answer.text.as_deref() == Some("Proceed")
+    ));
+    let lost_ack =
+        workflow_questions::status(&fixture.state, &caller, key.into(), hash, None).await?;
+    assert!(matches!(
+        lost_ack,
+        NodeRpcResult::WorkflowAskStatus {
+            decision: WorkflowQuestionDecision::Answered { .. }
+        }
+    ));
+    let expired = workflow_questions::status(
+        &fixture.state,
+        &caller,
+        expiry_key.into(),
+        expiry_hash,
+        Some(expiring.message_id),
+    )
+    .await?;
+    assert!(matches!(
+        expired,
+        NodeRpcResult::WorkflowAskStatus {
+            decision: WorkflowQuestionDecision::Expired {}
+        }
+    ));
+    fixture.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn hub_participant_addresses_are_qualified_by_destination() -> TestResult {
     let f = Fixture::new(Arc::new(OfflineBridge)).await?;
     let participant = f.admin.participant_id().ok_or("missing Hub participant")?;
@@ -1366,7 +1541,6 @@ async fn control_commands_resource_id_validation_and_result_budget() -> TestResu
         ErrorCode::DeliveryUnknown,
     )?;
 
-    let run_id = RunId::generate()?;
     bridge.set_payload(Some("bad\nrun".into()), None)?;
     result_code(
         run_workflow(
@@ -1384,7 +1558,7 @@ async fn control_commands_resource_id_validation_and_result_budget() -> TestResu
     )?;
 
     // Happy path + replay for stop_agent, respond_approval, run_workflow, cancel_workflow.
-    bridge.set_payload(Some(run_id.to_string()), Some(json!({"ok": true})))?;
+    bridge.set_payload(None, Some(json!({"ok": true})))?;
     let run_req = || -> TestResult<RunWorkflowRequest> {
         Ok(serde_json::from_value(json!({
             "target_node_id": node,
@@ -1393,6 +1567,7 @@ async fn control_commands_resource_id_validation_and_result_budget() -> TestResu
         }))?)
     };
     let ran = run_workflow(&f.state, &f.admin, "run-workflow-ok", run_req()?).await?;
+    let run_id = RunId::from_operation(&ran.operation_id);
     assert_eq!(ran.resource_id.as_deref(), Some(run_id.as_str()));
     assert_eq!(ran.result, Some(json!({"ok": true})));
     assert_eq!(
