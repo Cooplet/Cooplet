@@ -16,6 +16,7 @@ clap = { workspace = true }
 cooplet-client = { path = "../../packages/cooplet-client" }
 cooplet-platform = { path = "../../packages/cooplet-platform" }
 cooplet-protocol = { path = "../../packages/cooplet-protocol" }
+libc.workspace = true
 rusqlite = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }

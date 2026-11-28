@@ -552,8 +552,8 @@ async fn query_orders_ties_and_export_preserves_sequence_when_clocks_go_back() -
 }
 
 #[tokio::test]
-async fn sorting_large_envelopes_needs_only_key_sized_temporary_storage() -> TestResult {
-    use crate::support::{command, require_success};
+async fn large_envelopes_sort_and_export_under_file_size_limits() -> TestResult {
+    use crate::support::{command, history, require_success};
 
     let root = Scratch::new()?;
     let token = root.0.join("source.token");
@@ -577,23 +577,45 @@ async fn sorting_large_envelopes_needs_only_key_sized_temporary_storage() -> Tes
     fixture.page(0, snapshot(items, 1, 100)).await?;
     assert!(archive.wait().await?.success());
 
+    let file_limited_history = || {
+        let mut limited = command("sh");
+        limited.args([
+            "-c",
+            r#"ulimit -c 0 && ulimit -f 256 && exec "$@""#,
+            "history",
+        ]);
+        limited.arg(env!("CARGO_BIN_EXE_cooplet-history"));
+        limited.env("SQLITE_TMPDIR", &root.0);
+        limited
+    };
     // The pipe can carry the entire archive. A SQLite sort that copies all
     // three MiB of JSON into a temporary file exceeds the child's file limit.
     for args in [
         &["export", "--format", "jsonl", "--aggregate", "same-run"][..],
         &["query", "--limit", "100"],
     ] {
-        let output = command("sh")
-            .args(["-c", r#"ulimit -f 256 && exec "$@""#, "history"])
-            .arg(env!("CARGO_BIN_EXE_cooplet-history"))
+        let output = file_limited_history()
             .args(args)
             .arg("--db")
             .arg(&db)
-            .env("SQLITE_TMPDIR", &root.0)
             .output()?;
         let jsonl = require_success(output)?;
         assert_eq!(jsonl.iter().filter(|&&byte| byte == b'\n').count(), 100);
     }
+    let output_path = root.0.join("history.jsonl");
+    let export_file = |mut cmd: std::process::Command| {
+        cmd.args(["export", "--db"])
+            .arg(&db)
+            .args(["--format", "jsonl", "--out"])
+            .arg(&output_path)
+            .output()
+    };
+    // The same limit on the destination itself must leave the path reusable.
+    let failed = export_file(file_limited_history())?;
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(!output_path.exists());
+    require_success(export_file(history())?)?;
+    assert!(std::fs::metadata(output_path)?.len() > 3 * 1024 * 1024);
     Ok(())
 }
 

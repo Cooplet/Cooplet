@@ -188,6 +188,10 @@ fn export(db: &Path, filters: Filters, output: &Path) -> Result<()> {
     if db_path == output {
         return Err("output path is the archive database".into());
     }
+    // A file-size limit delivers SIGXFSZ before write returns EFBIG. Keep
+    // the process alive to report the write error and unlink its output.
+    let _file_size_signal =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(libc::SIGXFSZ))?;
     let file = create_private_file(&output)?;
     if let Err(error) = store::read_events(db, filters, OutputOrder::Journal, BufWriter::new(&file))
     {
