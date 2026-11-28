@@ -186,7 +186,7 @@ async fn info(State(state): State<StateData>, headers: HeaderMap) -> Response {
         return StatusCode::BAD_REQUEST.into_response();
     }
     if !state.ready.load(Ordering::Acquire) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return gateway_problem(StatusCode::SERVICE_UNAVAILABLE);
     }
     Json(NodeInfoResponse {
         node_id: state.id,
@@ -194,6 +194,18 @@ async fn info(State(state): State<StateData>, headers: HeaderMap) -> Response {
         protocol_version: 1,
     })
     .into_response()
+}
+
+fn gateway_problem(status: StatusCode) -> Response {
+    let body = json!({
+        "type": "about:blank", "title": "Gateway response", "status": status.as_u16()
+    });
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/problem+json")],
+        body.to_string(),
+    )
+        .into_response()
 }
 
 fn authorized(state: &StateData, headers: &HeaderMap) -> bool {
@@ -647,5 +659,42 @@ async fn floating_point_payloads_round_trip_and_identical_replays_remain_idempot
     archive.signal("TERM")?;
     assert!(archive.wait().await?.success());
     assert_eq!(export(&db)?, [original, next]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_problem_statuses_retry_a_subscription_from_the_same_cursor() -> TestResult {
+    let root = Scratch::new()?;
+    let token = root.0.join("source.token");
+    PrivateFs::write_private_file_atomic(&root.0, "source.token", TOKEN.as_bytes())?;
+    let mut fixture = Fixture::start(vec![ServiceScope::Read]).await?;
+    let db = root.0.join("archive.sqlite3");
+    let settings = root.0.join("history.toml");
+    config(
+        &settings,
+        &db,
+        &[(&fixture.id, &fixture.server.origin, &token)],
+    )?;
+    let mut archive = start_archive(&settings, false)?;
+    let first = event(&fixture.id, 1, EventKind::MessageCreated)?;
+    fixture.page(0, snapshot(vec![first.clone()], 1, 1)).await?;
+
+    for status in [
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        fixture
+            .next("/v1/events/stream", 1)
+            .await?
+            .reply(gateway_problem(status))?;
+    }
+    let stream = fixture.subscribe(1).await?;
+    let next = event(&fixture.id, 2, EventKind::WorkflowLog)?;
+    stream.event(&next)?;
+    assert_eq!(wait_status(&settings, &fixture.id, 2).await?.event_count, 2);
+    archive.signal("TERM")?;
+    assert!(archive.wait().await?.success());
+    assert_eq!(export(&db)?, [first, next]);
+    assert!(gaps(&db)?.is_empty());
     Ok(())
 }

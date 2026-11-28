@@ -62,7 +62,7 @@ Relative paths resolve from the TOML directory. Token files are regular, single-
 ./target/debug/cooplet-history status --config history.toml
 ```
 
-Continuous mode reconnects after temporary source failures. Send `SIGINT` or `SIGTERM` to flush accepted events and close the database. `--once` exits successfully after every source's initial head is committed, even if new events arrive while it runs. Run a single writer per database. Offline commands can read while it runs, and `status` works without network access or token files.
+Continuous mode reconnects after temporary source failures, including a reverse proxy's rate-limit or unavailable response. Send `SIGINT` or `SIGTERM` to flush accepted events and close the database. `--once` exits successfully after every source's initial head is committed, even if new events arrive while it runs. Run a single writer per database. Offline commands can read while it runs, and `status` works without network access or token files.
 
 The stored cursor is the last journal position processed. It may be ahead of the most recent archived envelope if the source's projection hides events. When retention has removed an unread range, History records the inclusive interval in `archive_gaps` and continues. Status reports each source's committed cursor, gap count, and event count. Source IDs remain in the archive after removal from the config.
 

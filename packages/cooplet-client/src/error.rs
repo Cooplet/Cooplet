@@ -3,6 +3,7 @@ use std::{fmt, io, sync::Arc};
 use cooplet_protocol::{ErrorCode, HubId, PROBLEM_JSON_MEDIA_TYPE, ProblemDetails};
 use http::{StatusCode, header::CONTENT_TYPE};
 use reqwest::Response;
+use serde_json::Value;
 
 const MAX_PROBLEM_BYTES: usize = 64 * 1024;
 
@@ -136,7 +137,7 @@ pub(crate) async fn parse_failure(
     };
     let problem: ProblemDetails = match serde_json::from_slice(&body) {
         Ok(problem) => problem,
-        Err(_) if declared_problem => {
+        Err(_) if declared_problem && !generic_transient_problem(status, &body) => {
             return ClientError::protocol("invalid Cooplet problem response");
         }
         Err(_) => return ClientError::unexpected(status),
@@ -174,4 +175,24 @@ pub(crate) async fn parse_failure(
         };
     }
     ClientError::Problem(Box::new(problem))
+}
+
+fn generic_transient_problem(status: StatusCode, body: &[u8]) -> bool {
+    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+        return false;
+    }
+    // An intermediary can return RFC 9457 JSON without the Cooplet fields.
+    // Preserve its HTTP status so callers can apply their retry policy.
+    let Ok(Value::Object(fields)) = serde_json::from_slice(body) else {
+        return false;
+    };
+    let cooplet_type = fields
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|uri| ErrorCode::ALL.iter().any(|code| code.type_uri() == uri));
+    !fields.contains_key("code")
+        && !cooplet_type
+        && fields
+            .get("status")
+            .is_none_or(|reported| reported.as_u64() == Some(u64::from(status.as_u16())))
 }
