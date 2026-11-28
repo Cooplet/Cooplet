@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use cooplet_protocol::{ParticipantId, ParticipantState};
-use cooplet_storage::{StorageError, WriteOutcome};
+use cooplet_storage::WriteOutcome;
 use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -916,52 +916,42 @@ async fn persist_runtime(
     state: ParticipantState,
     approval: Option<crate::clients::ApprovalWait>,
     event_seq: u64,
-) -> Result<bool, StorageError> {
+) -> crate::error::Result<bool> {
     let now = now_ms()?;
     let generation = live.generation;
-    for delay in [0, 10, 25, 50, 100] {
-        if delay > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-        }
-        let id = live.id.clone();
-        let approval = approval.clone();
-        let result = service
-            .db
-            .write_sqlite(move |tx| {
-                let mut events = Vec::new();
-                let applied = if let Some(wait) = approval {
-                    enter_awaiting_approval(
-                        tx,
-                        now,
-                        &id,
-                        generation,
-                        wait,
-                        ApprovalSource::Event(event_seq),
-                        &mut events,
-                    )?
-                    .is_some()
-                } else {
-                    set_runtime_state(
-                        tx,
-                        now,
-                        &id,
-                        generation,
-                        RuntimeStateChange {
-                            state,
-                            reason: None,
-                            event_seq: Some(event_seq),
-                        },
-                        &mut events,
-                    )?
-                };
-                Ok(WriteOutcome::with_events(applied, events))
-            })
-            .await;
-        if !matches!(result, Err(StorageError::Overloaded)) {
-            return result;
-        }
-    }
-    Err(StorageError::Overloaded)
+    let id = live.id.clone();
+    service
+        .operations
+        .record_proof(move |tx| {
+            let mut events = Vec::new();
+            let applied = if let Some(wait) = &approval {
+                enter_awaiting_approval(
+                    tx,
+                    now,
+                    &id,
+                    generation,
+                    wait.clone(),
+                    ApprovalSource::Event(event_seq),
+                    &mut events,
+                )?
+                .is_some()
+            } else {
+                set_runtime_state(
+                    tx,
+                    now,
+                    &id,
+                    generation,
+                    RuntimeStateChange {
+                        state,
+                        reason: None,
+                        event_seq: Some(event_seq),
+                    },
+                    &mut events,
+                )?
+            };
+            Ok(WriteOutcome::with_events(applied, events))
+        })
+        .await
 }
 
 #[cfg(test)]

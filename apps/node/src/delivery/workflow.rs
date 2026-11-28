@@ -340,7 +340,7 @@ impl DeliveryService {
     async fn expire_workflow_queue(&self, operation: OperationId) {
         let result = self
             .operations
-            .finalize(move |tx| {
+            .record_proof(move |tx| {
                 let now = crate::now_ms().map_err(NodeError::from)?;
                 let Some((queue_id, deadline, _)) = find_workflow_queue(tx, &operation)? else {
                     return Ok(WriteOutcome::new(()));
@@ -542,7 +542,7 @@ impl DeliveryService {
     ) -> Result<()> {
         let access = access.clone();
         let op = operation.clone();
-        let queued = self.operations.finalize(move |tx| {
+        let queued = self.operations.record_proof(move |tx| {
             // A terminal event correlated before the negative ACK wins. A
             // replay cannot claim another slot while this intake row is fenced.
             let row: Option<String> = tx.query_row(
@@ -553,7 +553,11 @@ impl DeliveryService {
                 params![queue_id, op.id.as_str()],
                 |row| row.get(0),
             ).optional()?;
-            let Some(state) = row else { return Ok(WriteOutcome::new(false)); };
+            let Some(state) = row else {
+                // A lost acknowledgement can leave the original queue item already rearmed.
+                let queued = tx.query_row("SELECT EXISTS(SELECT 1 FROM intake_queue WHERE queue_id = ?1 AND state = 'queued')", [queue_id], |row| row.get(0))?;
+                return Ok(WriteOutcome::new(queued));
+            };
             let now = crate::now_ms().map_err(NodeError::from)?;
             if now >= deadline || !matches!(state.as_str(), "running" | "interrupted") {
                 let (terminal, problem) = if now >= deadline {
@@ -583,7 +587,7 @@ impl DeliveryService {
         queue_state: &'static str,
         problem: NodeError,
     ) -> Result<()> {
-        self.operations.finalize(move |tx| {
+        self.operations.record_proof(move |tx| {
             let now = crate::now_ms().map_err(NodeError::from)?;
             let actor = tx.query_row(
                 "SELECT o.actor_id FROM operations o JOIN messages m ON m.operation_id = o.operation_id

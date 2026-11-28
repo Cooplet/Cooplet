@@ -47,6 +47,17 @@ pub(crate) enum ReceiptLookup {
 }
 
 impl ReceiptLookup {
+    pub(crate) fn terminal(self) -> Option<Result<Value>> {
+        match self {
+            Self::Missing | Self::Pending { .. } => None,
+            Self::Succeeded(value) => Some(Ok(value)),
+            Self::Failed(error) => Some(Err(error)),
+            Self::Unknown { id, problem, .. } => {
+                Some(Err(problem.unwrap_or_else(|| unconfirmed(id))))
+            }
+        }
+    }
+
     fn into_result(self, attempt: &OperationId) -> Result<Option<Value>> {
         match self {
             Self::Missing => Ok(None),
@@ -380,6 +391,23 @@ impl OperationBook {
                 }
                 result => return result.map_err(Into::into),
             }
+        }
+    }
+
+    /// A workflow waits for its receipt after HTTP 202. Keep the observed
+    /// outcome until recorded. Other callers retain their bounded HTTP finalizer.
+    pub(crate) async fn finalize_native<T, F>(&self, workflow: bool, write: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Transaction<'_>) -> std::result::Result<WriteOutcome<T>, WriteError<NodeError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        if workflow {
+            self.record_proof(write).await
+        } else {
+            self.finalize(write).await
         }
     }
 

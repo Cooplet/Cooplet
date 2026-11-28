@@ -695,7 +695,13 @@ async fn app_server_fixture() -> Test {
                 saved = true;
                 fs::write(cwd.join("fixture-rollout"), "saved fixture")?;
                 turn_count += 1;
-                if mode == "workflow-native-busy" && turn_count == 1 {
+                if matches!(mode.as_str(), "workflow-native-busy" | "workflow-held-busy")
+                    && turn_count == 1
+                {
+                    if mode == "workflow-held-busy" {
+                        fs::write(cwd.join("refusal-ready"), b"ready")?;
+                        wait_for_fixture_release(&cwd, "release-refusal").await?;
+                    }
                     send(&mut ws, json!({"id":req["id"], "error":{
                         "code":-32603,"message":"failed to submit turn input: ActiveTurnOutputSchemaMismatch",
                     }})).await?;

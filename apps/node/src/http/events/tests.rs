@@ -150,6 +150,7 @@ async fn pruning_between_stream_batches_reports_resync_without_a_broadcast() -> 
         token: TokenId::generate()?,
         workflow: None,
         events: receiver,
+        uncertain_commit: node.engine.db().subscribe_uncertain_commits(),
         shutdown: stopping,
         cursor: page.next_seq,
         pending: page.items.into(),
@@ -208,6 +209,7 @@ async fn broadcast_lag_replays_commits_and_revocation_closes_the_stream() -> Tes
         token,
         workflow: None,
         events: node.engine.db().subscribe(),
+        uncertain_commit: node.engine.db().subscribe_uncertain_commits(),
         shutdown: stopping,
         cursor: 0,
         pending: VecDeque::new(),
@@ -401,6 +403,66 @@ async fn multi_kind_pages_preserve_strict_seq_order_and_byte_budget() -> TestRes
 }
 
 #[tokio::test]
+async fn uncertain_commit_wakes_a_scoped_stream_before_its_next_ping() -> TestResult {
+    let scratch = Scratch::new()?;
+    let node = scratch.open().await?;
+    let db = node.engine.db();
+    let run = RunId::generate()?;
+    let (_shutdown, stopping) = watch::channel(false);
+    let (_closing, closing) = watch::channel(false);
+    let mut stream = StreamState {
+        reads: node.engine.reads().clone(),
+        node: node.info.node_id.clone(),
+        kinds: Some(vec![EventKind::WorkflowOperationFinished]),
+        token: TokenId::generate()?,
+        workflow: Some(WorkflowStream {
+            run_id: run.clone(),
+            closing,
+        }),
+        events: db.subscribe(),
+        uncertain_commit: db.subscribe_uncertain_commits(),
+        shutdown: stopping,
+        cursor: 0,
+        pending: VecDeque::new(),
+        catch_up: false,
+        authenticate_at: Instant::now() + AUTH_INTERVAL,
+        ping_at: Instant::now() + PING_INTERVAL,
+    };
+    let now = now_ms()?;
+    for (seq, acknowledged) in [(1, true), (2, false)] {
+        let event_run = run.clone();
+        let operation = cooplet_protocol::OperationId::generate()?;
+        let result = db
+            .write_sqlite(move |tx| {
+                let notice = append_event(
+                    tx,
+                    now,
+                    EventKind::WorkflowOperationFinished,
+                    AggregateType::WorkflowRun,
+                    event_run.as_str(),
+                    None,
+                    json!({"run_id":event_run, "operation_id":operation}),
+                )?;
+                if !acknowledged {
+                    // The data is durable but the actor's own COMMIT will fail.
+                    tx.execute_batch("COMMIT")?;
+                }
+                Ok(WriteOutcome::with_events((), vec![notice]))
+            })
+            .await;
+        assert_eq!(result.is_ok(), acknowledged);
+        let frame = tokio::time::timeout(Duration::from_secs(1), stream.next_frame()).await??;
+        let Some(EventStreamFrame::Event { event }) = frame else {
+            return Err(io_error("Expected a committed workflow event"));
+        };
+        assert_eq!(event.aggregate_id, run.as_str());
+        assert_eq!(event.seq, seq);
+    }
+    node.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn stream_advances_cursor_across_non_matching_notices_before_reading_matching_event()
 -> TestResult {
     let scratch = Scratch::new()?;
@@ -415,6 +477,7 @@ async fn stream_advances_cursor_across_non_matching_notices_before_reading_match
         token: TokenId::generate()?,
         workflow: None,
         events: receiver,
+        uncertain_commit: node.engine.db().subscribe_uncertain_commits(),
         shutdown: stopping,
         cursor: 0,
         pending: VecDeque::new(),

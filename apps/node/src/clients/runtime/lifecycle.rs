@@ -1093,8 +1093,14 @@ impl AgentService {
         let write = self
             .0
             .operations
-            .finalize(move |tx| -> WriteResult<_> {
+            .finalize_native(workflow.is_some(), move |tx| -> WriteResult<_> {
                 let mut row = load_participant(tx, &key.0)?.ok_or_else(not_found)?;
+                if row.generation == key.1
+                    && row.binding.core.state_reason.as_deref() == Some("native_open_failed")
+                    && (row.cleanly_stopped() || row.state == ParticipantState::Unknown)
+                {
+                    return Ok(WriteOutcome::new(clean && row.native_key.is_none()));
+                }
                 if row.generation != key.1 || row.state != ParticipantState::Starting {
                     return Err(unknown("open_generation_changed").into());
                 }

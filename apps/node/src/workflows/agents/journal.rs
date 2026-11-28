@@ -105,13 +105,16 @@ impl TurnWork {
         let participant = self.participant;
         let generation = slot.generation();
         let after_seq = slot.submitted_after_seq();
-        let saved_outcome = outcome.clone();
         let lifecycle_access = access.clone();
 
         // Process any early terminal event before deciding that an ACK loss is
         // unknown: the same slot can contain independently correlated proof.
-        let approval = ops
-            .finalize(move |tx| {
+        let approval = if matches!(
+            outcome,
+            SubmitOutcome::AwaitingApproval(_) | SubmitOutcome::Unknown(_)
+        ) {
+            let saved_outcome = outcome.clone();
+            ops.record_proof(move |tx| {
                 let mut events = Vec::new();
                 let pending = apply_submit_outcome(
                     tx,
@@ -124,8 +127,12 @@ impl TurnWork {
                 )?;
                 Ok(WriteOutcome::with_events(pending.is_some(), events))
             })
-            .await;
-        slot.finish(&outcome, approval.unwrap_or(false)).await;
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        slot.finish(&outcome, approval).await;
 
         if self.queued
             && matches!(
@@ -321,7 +328,7 @@ pub(crate) async fn settle_problem(
     } else {
         None
     };
-    let interrupted = ops.finalize(move |tx| {
+    let interrupted = ops.record_proof(move |tx| {
         let now = now_ms().map_err(NodeError::from)?;
         let problem = serialize_problem(&problem.0).map_err(NodeError::internal)?;
         let run_id = &access_in_tx.run_id;

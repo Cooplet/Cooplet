@@ -165,6 +165,7 @@ async fn start_stream(
     workflow: Option<WorkflowStream>,
 ) -> Result<Response> {
     let events = state.db.subscribe();
+    let uncertain_commit = state.db.subscribe_uncertain_commits();
     let first = read_page(
         &state.reads,
         &state.info.node_id,
@@ -187,6 +188,7 @@ async fn start_stream(
         token,
         workflow,
         events,
+        uncertain_commit,
         shutdown: state.shutdown.subscribe(),
         cursor: page.next_seq,
         pending: page.items.into(),
@@ -482,6 +484,7 @@ struct StreamState {
     token: TokenId,
     workflow: Option<WorkflowStream>,
     events: broadcast::Receiver<EventNotice>,
+    uncertain_commit: watch::Receiver<()>,
     shutdown: watch::Receiver<bool>,
     cursor: u64,
     pending: VecDeque<EventEnvelope>,
@@ -573,6 +576,10 @@ impl StreamState {
                 _ = self.shutdown.changed() => return Ok(None),
                 () = attempt_closed(self.workflow.as_mut()) => return Ok(None),
                 () = sleep_until(self.ping_at.min(self.authenticate_at)) => {},
+                changed = self.uncertain_commit.changed() => {
+                    if changed.is_err() { return Ok(None); }
+                    self.catch_up = true;
+                }
                 notification = self.events.recv() => match notification {
                     Ok(notice) => {
                         self.handle_notice(notice);

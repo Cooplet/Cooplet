@@ -95,11 +95,21 @@ async fn workflow_direct_native_busy_is_a_known_failure() -> Test {
     let (_daemon, client) = start_fixture(
         &fixture,
         &runtime,
-        "workflow-native-busy",
+        "workflow-held-busy",
         &EXISTING_AGENT.replace("MODE", "direct_now"),
     )
     .await?;
     let id = start_run(&fixture).await?;
+    marker(&fixture, "refusal-ready").await?;
+    let writer = Connection::open_with_flags(
+        fixture.state.join("node.sqlite3"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    writer.busy_timeout(Duration::from_secs(5))?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    fs::write(fixture.root.join("work/release-refusal"), b"go")?;
+    sleep(Duration::from_secs(6)).await;
+    writer.execute_batch("ROLLBACK")?;
     let failed = status_until(&client, &id, "failed").await?;
     assert_eq!(failed["error"]["code"], "participant_busy");
     assert_eq!(

@@ -482,7 +482,12 @@ impl AgentService {
         let operation = operation.clone();
         self.0
             .operations
-            .finalize(move |tx| -> WriteResult<_> {
+            .finalize_native(workflow.is_some(), move |tx| -> WriteResult<_> {
+                if workflow.is_some()
+                    && let Some(saved) = operation.lookup_state(tx)?.terminal()
+                {
+                    return Ok(WriteOutcome::new(decode(saved?)?));
+                }
                 let mut row = load_participant(tx, &id)?.ok_or_else(not_found)?;
                 if row.generation != generation || row.state != ParticipantState::Stopping {
                     return Err(unknown("stop_generation_changed").into());

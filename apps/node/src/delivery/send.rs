@@ -755,7 +755,15 @@ impl DeliveryService {
             .clone()
             .ok_or_else(|| NodeError::internal("Direct result lacks a message ID"))?;
         self.operations
-            .finalize(move |tx| {
+            .finalize_native(workflow.is_some(), move |tx| {
+                if workflow.is_some()
+                    && let Some(saved) = operation.lookup_state(tx)?.terminal()
+                {
+                    return Ok(WriteOutcome::new(FinishedDirect {
+                        response: saved.and_then(SendMessageResponse::decode),
+                        approval_current: false,
+                    }));
+                }
                 let mut events = Vec::new();
                 let approval = apply_submit_outcome(
                     tx,
