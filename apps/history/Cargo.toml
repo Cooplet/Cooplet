@@ -19,7 +19,7 @@ cooplet-protocol = { path = "../../packages/cooplet-protocol" }
 rusqlite = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }

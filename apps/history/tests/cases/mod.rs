@@ -131,9 +131,11 @@ impl Frames {
     fn send(&self, frame: EventStreamFrame) -> TestResult {
         let mut line = serde_json::to_vec(&frame)?;
         line.push(b'\n');
-        self.0
-            .send(Bytes::from(line))
-            .map_err(|_| "fixture stream closed")?;
+        self.raw(Bytes::from(line))
+    }
+
+    fn raw(&self, bytes: Bytes) -> TestResult {
+        self.0.send(bytes).map_err(|_| "fixture stream closed")?;
         Ok(())
     }
 
@@ -560,5 +562,90 @@ async fn empty_continuous_source_obtains_a_positive_cursor_before_subscribing() 
     assert!(archive.wait().await?.success());
     assert_eq!(export(&db)?, [first, next]);
     assert_eq!(gaps(&db)?, [(1, 1, "cursor_pruned".into())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_stream_line_reconnects_from_the_last_committed_frame() -> TestResult {
+    let root = Scratch::new()?;
+    let token = root.0.join("source.token");
+    PrivateFs::write_private_file_atomic(&root.0, "source.token", TOKEN.as_bytes())?;
+    let mut fixture = Fixture::start(vec![ServiceScope::Read]).await?;
+    let db = root.0.join("archive.sqlite3");
+    let settings = root.0.join("history.toml");
+    config(
+        &settings,
+        &db,
+        &[(&fixture.id, &fixture.server.origin, &token)],
+    )?;
+    let mut archive = start_archive(&settings, false)?;
+    fixture.page(0, snapshot(Vec::new(), 1, 1)).await?;
+
+    let first = event(&fixture.id, 2, EventKind::MessageCreated)?;
+    let second = event(&fixture.id, 3, EventKind::WorkflowLog)?;
+    let stream = fixture.subscribe(1).await?;
+    stream.event(&first)?;
+    stream.raw(Bytes::from_static(b"{\"type\":\"event\",\"event\":{"))?;
+    drop(stream);
+
+    let resumed = fixture.subscribe(2).await?;
+    assert_eq!(export(&db)?, std::slice::from_ref(&first));
+    resumed.event(&second)?;
+    resumed.raw(Bytes::from_static(b"{invalid frame}\n"))?;
+    assert!(!archive.wait().await?.success());
+    assert_eq!(status(&settings)?.sources[0].last_seq, 3);
+    assert_eq!(export(&db)?, [first, second]);
+    assert!(gaps(&db)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn floating_point_payloads_round_trip_and_identical_replays_remain_idempotent() -> TestResult
+{
+    let root = Scratch::new()?;
+    let token = root.0.join("source.token");
+    PrivateFs::write_private_file_atomic(&root.0, "source.token", TOKEN.as_bytes())?;
+    let mut fixture = Fixture::start(vec![ServiceScope::Read]).await?;
+    let db = root.0.join("archive.sqlite3");
+    let settings = root.0.join("history.toml");
+    config(
+        &settings,
+        &db,
+        &[(&fixture.id, &fixture.server.origin, &token)],
+    )?;
+
+    let mut original = event(&fixture.id, 1, EventKind::ThreadPinUpdated)?;
+    let ordinary = "938.5958677423489".parse::<f64>()?;
+    let large = "2.2790121708605243e+274".parse::<f64>()?;
+    original.payload["value_json"] = json!([ordinary, large]);
+    let mut first = start_archive(&settings, true)?;
+    fixture
+        .page(0, snapshot(vec![original.clone()], 1, 1))
+        .await?;
+    assert!(first.wait().await?.success());
+
+    let archived = export(&db)?;
+    assert_eq!(
+        archived[0].payload["value_json"][0]
+            .as_f64()
+            .map(f64::to_bits),
+        Some(ordinary.to_bits())
+    );
+    assert_eq!(
+        archived[0].payload["value_json"][1]
+            .as_f64()
+            .map(f64::to_bits),
+        Some(large.to_bits())
+    );
+
+    let mut archive = start_archive(&settings, false)?;
+    let stream = fixture.subscribe(1).await?;
+    stream.event(&original)?;
+    let next = event(&fixture.id, 2, EventKind::ThreadPostCreated)?;
+    stream.event(&next)?;
+    assert_eq!(wait_status(&settings, &fixture.id, 2).await?.event_count, 2);
+    archive.signal("TERM")?;
+    assert!(archive.wait().await?.success());
+    assert_eq!(export(&db)?, [original, next]);
     Ok(())
 }

@@ -4,7 +4,7 @@ use cooplet_client::{ClientError, EventStream};
 use cooplet_protocol::EventStreamFrame;
 use tokio::time::{Instant, sleep_until};
 
-use super::{Feed, FeedResult, check_event, invalid, wait_for_stop};
+use super::{Feed, FeedError, FeedResult, check_event, invalid, wait_for_stop};
 use crate::store::{Batch, MAX_BATCH_BYTES, MAX_BATCH_EVENTS, PendingEvent};
 
 const STREAM_IDLE: Duration = Duration::from_secs(60);
@@ -55,10 +55,12 @@ impl Feed {
                         Some(Ok(EventStreamFrame::ResyncRequired { .. })) => {
                             break Err(invalid("unexpected unnormalized EventBus resync"));
                         }
+                        // EventStream reports a body that ends mid-line as this protocol error.
+                        Some(Err(ClientError::Protocol(message))) if message == "truncated NDJSON frame" => {
+                            break Err(stream_eof("EventBus stream ended inside an NDJSON frame"));
+                        }
                         Some(Err(error)) => break Err(error.into()),
-                        None => break Err(ClientError::from(io::Error::new(
-                            io::ErrorKind::UnexpectedEof, "EventBus stream closed",
-                        )).into()),
+                        None => break Err(stream_eof("EventBus stream closed")),
                     };
                     if let Err(error) = check_event(&self.source.id, &event) {
                         break Err(error);
@@ -114,6 +116,10 @@ impl Feed {
         self.cursor = self.writer.commit(&self.source.id, batch).await?;
         Ok(())
     }
+}
+
+fn stream_eof(reason: &'static str) -> FeedError {
+    ClientError::from(io::Error::new(io::ErrorKind::UnexpectedEof, reason)).into()
 }
 
 async fn wait_until(deadline: Option<Instant>) {

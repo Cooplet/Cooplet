@@ -246,7 +246,7 @@ fn check_read_cli(
             .output()
     };
     let result = require_success(query("Fixture %_")?)?;
-    assert_eq!(envelopes(&result)?, [log.clone()]);
+    assert_eq!(envelopes(&result)?, std::slice::from_ref(log));
     assert!(require_success(query("fixture %_")?)?.is_empty());
     let output = root.0.join("export.jsonl");
     let stdout = require_success(
@@ -283,7 +283,7 @@ fn check_read_cli(
     )?;
     assert_eq!(fs::metadata(&output)?.permissions().mode() & 0o777, 0o600);
     assert_eq!(fs::read(&output)?, stdout);
-    assert_eq!(envelopes(&stdout)?, [log.clone()]);
+    assert_eq!(envelopes(&stdout)?, std::slice::from_ref(log));
     assert!(
         !history()
             .args(["export", "--format", "jsonl", "--db"])
