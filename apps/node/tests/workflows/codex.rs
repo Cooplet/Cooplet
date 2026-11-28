@@ -434,10 +434,11 @@ async fn workflow_cancel_and_daemon_stop_reap_workers_and_agents() -> Test {
     let Some(runtime) = required_runtime().await? else {
         return Ok(());
     };
-    for (with_sigterm, mode) in [
-        (false, "workflow-hold"),
-        (true, "workflow-hold"),
-        (false, "workflow-hold-open"),
+    for (with_sigterm, mode, reject_stopping) in [
+        (false, "workflow-hold", false),
+        (true, "workflow-hold", false),
+        (false, "workflow-hold-open", false),
+        (false, "workflow-hold", true),
     ] {
         let fixture = Fixture::new()?;
         let (mut daemon, client) =
@@ -460,6 +461,18 @@ async fn workflow_cancel_and_daemon_stop_reap_workers_and_agents() -> Test {
         };
         assert!([worker, child, agent].into_iter().all(process_alive));
         assert!(Path::new(token).is_file());
+        if reject_stopping {
+            let writer = Connection::open_with_flags(
+                fixture.state.join("node.sqlite3"),
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?;
+            writer.busy_timeout(Duration::from_secs(1))?;
+            writer.execute_batch(
+                "CREATE TRIGGER deny_stopping BEFORE UPDATE OF state ON participants
+                 WHEN NEW.kind = 'agent' AND NEW.state = 'stopping'
+                 BEGIN SELECT RAISE(ABORT, 'fixture stopping write rejected'); END;",
+            )?;
+        }
         if with_sigterm {
             let begin = Instant::now();
             stop_daemon(&mut daemon).await?;
@@ -486,6 +499,12 @@ async fn workflow_cancel_and_daemon_stop_reap_workers_and_agents() -> Test {
                 .all(|pid| !process_alive(pid))
         );
         assert_eq!(child_counts(&fixture, &id)?, (1, 1));
+        let valid_agent_tokens: i64 = database(&fixture)?.query_row(
+            "SELECT count(*) FROM participant_credentials c JOIN participants p USING(participant_id)
+             WHERE p.ephemeral_for_run_id = ?1 AND c.revoked_at_ms IS NULL",
+            [id.as_str()], |row| row.get(0),
+        )?;
+        assert_eq!(valid_agent_tokens, 0);
         assert!(!Path::new(token).exists());
     }
     Ok(())

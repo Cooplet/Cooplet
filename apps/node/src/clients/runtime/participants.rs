@@ -73,6 +73,12 @@ pub(super) struct ParticipantRow {
 }
 
 impl ParticipantRow {
+    pub(super) fn cleanly_stopped(&self) -> bool {
+        self.state == ParticipantState::Stopped
+            && self.identity.is_none()
+            && self.binding.core.lifecycle_block.is_none()
+    }
+
     fn decode(row: &Row<'_>) -> rusqlite::Result<Self> {
         let client_kind: Option<String> = row.get(3)?;
         let store_namespace: Option<String> = row.get(4)?;

@@ -5,7 +5,7 @@ import {
   apiProblem,
   ConnectionError,
   segment,
-  uncertainRead,
+  asInterruption,
   type WorkflowTransport,
 } from './transport.js';
 
@@ -55,7 +55,7 @@ export class OperationEvents {
     }
     this.#listening = true;
     void this.#listenForEvents()
-      .catch((error: unknown) => this.#rejectAll(uncertainRead(error)))
+      .catch((error: unknown) => this.#rejectAll(asInterruption(error)))
       .finally(() => {
         this.#listening = false;
         this.#listen();
@@ -186,7 +186,7 @@ export class OperationEvents {
       operation.dirty = false;
       const path = `${this.#transport.runPath}/operations/${segment(id)}`;
       const value = await this.#transport.readJson<unknown>(path).catch((error: unknown) => {
-        throw uncertainRead(error);
+        throw asInterruption(error);
       });
       if (!isRecord(value) || value.operation_id !== id) {
         throw protocolError('The operation receipt does not match the pending request');

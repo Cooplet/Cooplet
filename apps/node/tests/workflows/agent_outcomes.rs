@@ -190,7 +190,7 @@ async fn workflow_run_once_cleanup_write_error_interrupts_and_preserves_candidat
     writer.busy_timeout(Duration::from_secs(1))?;
     writer.execute_batch(
         "CREATE TRIGGER test_cleanup_failure BEFORE UPDATE ON participants
-         WHEN new.state = 'stopping' AND old.ephemeral_for_run_id IS NOT NULL
+         WHEN new.state = 'stopped' AND old.ephemeral_for_run_id IS NOT NULL
          BEGIN SELECT RAISE(ABORT, 'fixture cleanup write failure'); END;",
     )?;
     fs::write(fixture.root.join("work/release-native-result"), b"go")?;

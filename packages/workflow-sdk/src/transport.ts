@@ -23,8 +23,7 @@ export function apiProblem(body: unknown, status?: number): WorkflowError {
   });
 }
 
-export function uncertainRead(error: unknown): unknown {
-  // A failed read cannot establish the durable outcome of a step or effect.
+export function asInterruption(error: unknown): unknown {
   if (error instanceof WorkflowError && !error.interruption) {
     return new WorkflowError(error.code, error.message, {
       ...(error.status !== undefined ? { status: error.status } : {}),
@@ -92,7 +91,15 @@ export class WorkflowTransport {
   async postJson(path: string, json: string): Promise<void> {
     const response = await this.fetch(path, jsonRequest(json));
     if (!response.ok) {
-      await this.readResponse(response);
+      try {
+        await this.readResponse(response);
+      } catch (error) {
+        // A failed journal write cannot establish a business outcome.
+        if (response.status >= 500 || response.status === 429) {
+          throw asInterruption(error);
+        }
+        throw error;
+      }
     } else {
       await response.body?.cancel().catch(() => undefined);
     }

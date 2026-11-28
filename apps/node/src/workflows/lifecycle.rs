@@ -637,11 +637,6 @@ impl WorkflowService {
         };
         attempt.close();
         let timed_out = matches!(exit, WorkerExit::TimedOut);
-        if timed_out {
-            // A timeout stays terminal even when cleanup needs a later restart.
-            // Record that intent before starting process and filesystem cleanup.
-            self.begin_worker_cleanup(attempt, true).await;
-        }
         let run = attempt.access.run_id.clone();
         let reason = match exit {
             WorkerExit::Stop(StopRequest::Cancel)
@@ -651,13 +646,11 @@ impl WorkflowService {
             // reaped after group cleanup). Reopen is still gated on run state.
             _ => WorkflowAgentCleanup::Interrupted,
         };
-        let revoke = async {
-            if !timed_out {
-                self.begin_worker_cleanup(attempt, false).await;
-            }
-        };
         let unlink = worker::unlink_token(self.config.state_dir.clone(), attempt.access.clone());
-        let (terminated, agents_gone, (), token_removed) = tokio::join!(
+        // Journal the intent while stopping the processes. Writer backpressure must
+        // never extend the runtime limit. Finalization waits for all cleanup evidence.
+        let ((), terminated, agents_gone, token_removed) = tokio::join!(
+            self.begin_worker_cleanup(attempt, timed_out),
             async {
                 match process {
                     Some(process) => {
@@ -669,7 +662,6 @@ impl WorkflowService {
                 }
             },
             self.agents.cleanup_workflow_agents(&run, reason),
-            revoke,
             unlink,
         );
         let exit = if matches!(exit, WorkerExit::Exited(_)) {

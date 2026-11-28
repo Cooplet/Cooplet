@@ -114,7 +114,9 @@ it('closes the step context while the failed checkpoint is being written', async
   const saving = deferred<void>();
   const release = deferred<void>();
   const seen = mockNode(async (request) => {
-    if (request.method === 'GET') return Response.json({ items: [] });
+    if (request.method === 'GET') {
+      return Response.json({ items: [] });
+    }
     if (requestJson(request).phase === 'failed') {
       saving.fulfill();
       await release.promise;
@@ -362,6 +364,41 @@ it('does not turn an HTTP error reading an admitted operation into a durable fai
     { prompt: 'Build' },
   ]);
 });
+
+it.each(['started', 'completed', 'failed', 'finish'])(
+  'keeps the run resumable when %s cannot be recorded',
+  async (phase) => {
+    let refused = false;
+    const seen = mockNode((request) => {
+      if (request.method === 'POST' && !refused) {
+        const body = requestJson(request);
+        if (body.phase === phase || (phase === 'finish' && body.status === 'completed')) {
+          refused = true;
+          return Response.json(
+            { code: 'overloaded', detail: 'Writer busy' },
+            {
+              status: 503,
+              headers: { 'Content-Type': 'application/problem+json' },
+            },
+          );
+        }
+      }
+      return initial(request) ?? empty();
+    });
+    await expect(
+      runWorkflow(session(), {
+        run: (ctx) =>
+          ctx.step('saved', () =>
+            phase === 'failed' ? Promise.reject(new Error('failed')) : Promise.resolve(42),
+          ),
+      }),
+    ).resolves.toMatchObject({ exitCode: 75 });
+    expect(refused).toBe(true);
+    expect(seen.filter((req) => req.method === 'POST').map(requestJson)).not.toContainEqual(
+      expect.objectContaining({ status: 'failed' }),
+    );
+  },
+);
 
 it('checks wire bytes for checkpoint and finish and records confirmed errors without leaking the token', async () => {
   const seen = mockNode((request) => initial(request) ?? empty());

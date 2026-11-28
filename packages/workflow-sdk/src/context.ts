@@ -10,7 +10,7 @@ import {
   interrupted,
   jsonRequest,
   segment,
-  uncertainRead,
+  asInterruption,
   WorkflowTransport,
   type WorkflowEnvironment,
 } from './transport.js';
@@ -43,7 +43,9 @@ export class WorkflowSession {
 
   async load<T extends JsonValue>(): Promise<T> {
     const { runPath } = this.transport;
-    const run: unknown = await this.transport.readJson(runPath);
+    const run: unknown = await this.transport.readJson(runPath).catch((error: unknown) => {
+      throw asInterruption(error);
+    });
     if (
       !isRecord(run) ||
       run.run_id !== this.#env.runId ||
@@ -102,7 +104,7 @@ export class WorkflowSession {
       const page: unknown = await this.transport
         .readJson(`${path}?key=${encodeURIComponent(key)}`)
         .catch((error: unknown) => {
-          throw uncertainRead(error);
+          throw asInterruption(error);
         });
       if (
         !isRecord(page) ||

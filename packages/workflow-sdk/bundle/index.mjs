@@ -61,7 +61,7 @@ function apiProblem(body, status) {
 		interruption: status === 401 || code === "delivery_unknown" || code === "operation_in_progress"
 	});
 }
-function uncertainRead(error) {
+function asInterruption(error) {
 	if (error instanceof WorkflowError && !error.interruption) return new WorkflowError(error.code, error.message, {
 		...error.status !== void 0 ? { status: error.status } : {},
 		interruption: true
@@ -109,7 +109,12 @@ var WorkflowTransport = class {
 	}
 	async postJson(path, json) {
 		const response = await this.fetch(path, jsonRequest(json));
-		if (!response.ok) await this.readResponse(response);
+		if (!response.ok) try {
+			await this.readResponse(response);
+		} catch (error) {
+			if (response.status >= 500 || response.status === 429) throw asInterruption(error);
+			throw error;
+		}
 		else await response.body?.cancel().catch(() => void 0);
 	}
 	async effect(path, init) {
@@ -196,7 +201,7 @@ var OperationEvents = class {
 	#listen() {
 		if (this.#listening || this.#pending.size === 0 || this.#signal.aborted) return;
 		this.#listening = true;
-		this.#listenForEvents().catch((error) => this.#rejectAll(uncertainRead(error))).finally(() => {
+		this.#listenForEvents().catch((error) => this.#rejectAll(asInterruption(error))).finally(() => {
 			this.#listening = false;
 			this.#listen();
 		});
@@ -282,7 +287,7 @@ var OperationEvents = class {
 			operation.dirty = false;
 			const path = `${this.#transport.runPath}/operations/${segment(id)}`;
 			const value = await this.#transport.readJson(path).catch((error) => {
-				throw uncertainRead(error);
+				throw asInterruption(error);
 			});
 			if (!isRecord(value) || value.operation_id !== id) throw protocolError("The operation receipt does not match the pending request");
 			if (value.state === "pending") continue;
@@ -349,7 +354,9 @@ var WorkflowSession = class {
 	}
 	async load() {
 		const { runPath } = this.transport;
-		const run = await this.transport.readJson(runPath);
+		const run = await this.transport.readJson(runPath).catch((error) => {
+			throw asInterruption(error);
+		});
 		if (!isRecord(run) || run.run_id !== this.#env.runId || run.state !== "running" || !Object.hasOwn(run, "params")) throw new WorkflowError("workflow_interrupted", "The workflow attempt is not active", { interruption: true });
 		return run.params;
 	}
@@ -384,7 +391,7 @@ var WorkflowSession = class {
 		let open = true;
 		try {
 			const page = await this.transport.readJson(`${path}?key=${encodeURIComponent(key)}`).catch((error) => {
-				throw uncertainRead(error);
+				throw asInterruption(error);
 			});
 			if (!isRecord(page) || !Array.isArray(page.items) || page.items.length > 1 || page.next_after !== void 0) throw invalidCheckpoint();
 			if (page.items.length) {

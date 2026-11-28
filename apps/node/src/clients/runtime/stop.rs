@@ -585,56 +585,78 @@ impl AgentService {
         })
         .await
         .map_err(|_| unknown("workflow_agent_cleanup_pending"))??;
-        let run = run_id.clone();
-        let row = self
-            .0
-            .operations
-            .finalize(move |tx| -> WriteResult<_> {
-                let Some(mut row) = load_participant(tx, &id)? else {
-                    return Err(not_found().into());
-                };
-                if row.ephemeral_for_run_id.as_deref() != Some(run.as_str()) {
-                    return Err(not_found().into());
-                }
-                let now = now_ms().map_err(NodeError::from)?;
-                let mut events = Vec::new();
-                if row.state == ParticipantState::Stopped
-                    && row.identity.is_none()
-                    && row.binding.core.lifecycle_block.is_none()
-                {
-                    events.extend(recover_run_once(tx, now, &run)?);
-                    return Ok(WriteOutcome::with_events(None, events));
-                }
-                if row.ownership != ProcessOwnership::Managed {
-                    return Err(unknown("workflow_agent_cleanup_unverified").into());
-                }
-                if row.state != ParticipantState::Stopping {
-                    transition_stopping(tx, &mut row, now, Some(run.as_str()), &mut events)?;
-                }
-                Ok(WriteOutcome::with_events(Some(row), events))
-            })
-            .await?;
-        let Some(row) = row else {
-            return Ok(true);
-        };
-        let key = (row.id.clone(), row.generation);
-        let clean = self.stop_transport_with_grace(&row, protocol_stop).await;
-        if clean {
-            remove_runtime_dir(self.0.config.state_dir.clone(), key).await;
+        // The mutation lease pins this participant generation until both cleanup
+        // and its receipt have settled. Verify ownership before touching its group.
+        let row = self.participant_row(&id).await?;
+        if row.ephemeral_for_run_id.as_deref() != Some(run_id.as_str()) {
+            return Err(not_found());
         }
+        if row.ownership != ProcessOwnership::Managed {
+            return Err(unknown("workflow_agent_cleanup_unverified"));
+        }
+        let clean = if row.cleanly_stopped() {
+            true
+        } else {
+            let run = run_id.clone();
+            let generation = row.generation;
+            let stopping = self.0.operations.finalize(move |tx| -> WriteResult<()> {
+                let mut current = load_participant(tx, &id)?.ok_or_else(not_found)?;
+                if current.generation != generation
+                    || current.ephemeral_for_run_id.as_deref() != Some(run.as_str())
+                {
+                    return Err(unknown("workflow_agent_cleanup_unconfirmed").into());
+                }
+                let mut events = Vec::new();
+                if current.state != ParticipantState::Stopping {
+                    transition_stopping(
+                        tx,
+                        &mut current,
+                        now_ms().map_err(NodeError::from)?,
+                        Some(run.as_str()),
+                        &mut events,
+                    )?;
+                }
+                Ok(WriteOutcome::with_events((), events))
+            });
+            let (marked, clean) = tokio::join!(
+                stopping,
+                self.stop_transport_with_grace(&row, protocol_stop)
+            );
+            if let Err(error) = marked {
+                tracing::warn!(%error, participant_id = %row.id, "Could not journal workflow agent shutdown before cleanup");
+            }
+            let key = (row.id.clone(), row.generation);
+            if clean {
+                remove_runtime_dir(self.0.config.state_dir.clone(), key).await;
+            }
+            clean
+        };
         let run = run_id.clone();
         let boot_id = self.0.boot.current();
         self.0
             .operations
-            .finalize(move |tx| -> WriteResult<_> {
+            .record_proof(move |tx| -> WriteResult<_> {
                 let mut current = load_participant(tx, &row.id)?.ok_or_else(not_found)?;
                 if current.generation != row.generation
-                    || current.state != ParticipantState::Stopping
                     || current.ephemeral_for_run_id.as_deref() != Some(run.as_str())
                 {
                     return Err(unknown("workflow_agent_cleanup_unconfirmed").into());
                 }
                 let now = now_ms().map_err(NodeError::from)?;
+                revoke_participant_credentials(tx, now, current.id.as_str())?;
+                // A preceding commit may have succeeded without an acknowledgement.
+                if clean && current.cleanly_stopped() {
+                    return Ok(WriteOutcome::with_events(
+                        true,
+                        recover_run_once(tx, now, &run)?,
+                    ));
+                }
+                if !clean
+                    && current.state == ParticipantState::Unknown
+                    && current.binding.core.state_reason.as_deref() == Some("cleanup_unverified")
+                {
+                    return Ok(WriteOutcome::new(false));
+                }
                 let mut events = Vec::new();
                 finish_stop(
                     tx,
