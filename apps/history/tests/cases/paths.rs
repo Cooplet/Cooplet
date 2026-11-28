@@ -203,6 +203,32 @@ fn sidecar_lock(path: &Path) -> PathBuf {
     name.into()
 }
 
+#[test]
+fn group_or_other_writable_config_is_rejected_before_token_access() -> TestResult {
+    let root = Scratch::new()?;
+    let settings = root.0.join("history.toml");
+    let db = root.0.join("archive.sqlite3");
+    let missing_token = root.0.join("missing-token");
+    let node = SourceId::from(NodeId::generate()?);
+    config(
+        &settings,
+        &db,
+        &[(&node, "http://127.0.0.1:1", &missing_token)],
+    )?;
+    for mode in [0o664, 0o646] {
+        fs::set_permissions(&settings, fs::Permissions::from_mode(mode))?;
+        let output = history()
+            .args(["run", "--once", "--config"])
+            .arg(&settings)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(std::str::from_utf8(&output.stderr)?.contains("writable by group or others"));
+        assert!(!db.exists());
+        assert!(!sidecar_lock(&db).exists());
+    }
+    Ok(())
+}
+
 fn rejected(config: &Path) -> TestResult<bool> {
     Ok(!history()
         .args(["run", "--once", "--config"])

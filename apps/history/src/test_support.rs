@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf};
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 
 use cooplet_platform::PrivateFs;
 use cooplet_protocol::{AggregateType, EventEnvelope, EventId, EventKind, NodeId, SourceId};
@@ -26,6 +26,7 @@ impl Archive {
              token_file = \"node.token\"\n"
             ),
         )?;
+        fs::set_permissions(&config_file, fs::Permissions::from_mode(0o644))?;
         let config = Config::load(&config_file)?;
         Ok(Self { dir, config })
     }

@@ -86,6 +86,9 @@ impl Config {
         if metadata.uid() != current_euid() || metadata.nlink() != 1 {
             return Err("config must be a single-link file owned by the current user".into());
         }
+        if metadata.mode() & 0o022 != 0 {
+            return Err("config must not be writable by group or others".into());
+        }
         let mut bytes = Vec::new();
         (&config_file)
             .take(MAX_CONFIG_BYTES + 1)

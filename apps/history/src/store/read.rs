@@ -94,7 +94,14 @@ pub fn read_events(
     let mut conn = reader(path)?;
     let tx = conn.transaction()?;
     validate_schema(&tx)?;
-    let mut sql = String::from("SELECT payload_json FROM archive_events WHERE 1");
+    // A plain journal export can stream directly from the (source_id, seq)
+    // index. Other plans can require a temporary sort. Keep payloads out of
+    // that sort and fetch them by primary key in the same read transaction.
+    let direct = matches!(order, OutputOrder::Journal)
+        && filters.aggregate.is_none()
+        && filters.since_ms.is_none();
+    let column = if direct { "payload_json" } else { "id" };
+    let mut sql = format!("SELECT {column} FROM archive_events WHERE 1");
     let mut binds: Vec<&dyn ToSql> = Vec::new();
     let source = filters.source.as_ref().map(|id| id.as_str());
     let kind = filters.kind.as_ref().map(|kind| kind.as_str());
@@ -137,10 +144,20 @@ pub fn read_events(
         OutputOrder::Journal => sql.push_str(" ORDER BY source_id, seq"),
     }
     let mut statement = tx.prepare(&sql)?;
+    let mut lookup = if direct {
+        None
+    } else {
+        Some(tx.prepare("SELECT payload_json FROM archive_events WHERE id = ?")?)
+    };
     let mut rows = statement.query(params_from_iter(binds))?;
     while let Some(row) = rows.next()? {
-        let value = row.get_ref(0)?.as_str()?;
-        output.write_all(value.as_bytes())?;
+        if let Some(payload) = &mut lookup {
+            let id: i64 = row.get(0)?;
+            let value: String = payload.query_row([id], |row| row.get(0))?;
+            output.write_all(value.as_bytes())?;
+        } else {
+            output.write_all(row.get_ref(0)?.as_str()?.as_bytes())?;
+        }
         output.write_all(b"\n")?;
     }
     output.flush()?;

@@ -40,7 +40,7 @@ EXPIRES_AT_MS=$(( ($(date +%s) + 30 * 24 * 60 * 60) * 1000 ))
 
 Save the token from the first successful issuance response. A retry with the same idempotency key returns a receipt without the secret. If the token was lost, revoke it and issue a replacement with a new key.
 
-Save `history.toml` alongside `private/` and replace the source ID with the full ID recorded at initialization.
+Save `history.toml` alongside `private/` in a trusted directory and replace the source ID with the full ID recorded at initialization. The config selects where History sends each bearer. Use a regular, single-link file owned by the account running History, with write permission restricted to its owner (for example, `0644` or `0600`).
 
 ```toml
 db = "private/history.sqlite3"

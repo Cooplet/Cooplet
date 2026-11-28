@@ -198,7 +198,10 @@ async fn info(State(state): State<StateData>, headers: HeaderMap) -> Response {
 
 fn gateway_problem(status: StatusCode) -> Response {
     let body = json!({
-        "type": "about:blank", "title": "Gateway response", "status": status.as_u16()
+        "type": "https://gateway.example/problems/upstream",
+        "title": "Gateway response",
+        "status": status.as_u16(),
+        "code": "UPSTREAM_DRAINING"
     });
     (
         status,
@@ -545,6 +548,52 @@ async fn query_orders_ties_and_export_preserves_sequence_when_clocks_go_back() -
         [a2.clone(), a1, b1]
     );
     assert_eq!(envelopes(&require_success(query("1")?)?)?, [a2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sorting_large_envelopes_needs_only_key_sized_temporary_storage() -> TestResult {
+    use crate::support::{command, require_success};
+
+    let root = Scratch::new()?;
+    let token = root.0.join("source.token");
+    PrivateFs::write_private_file_atomic(&root.0, "source.token", TOKEN.as_bytes())?;
+    let mut fixture = Fixture::start(vec![ServiceScope::Read]).await?;
+    let db = root.0.join("archive.sqlite3");
+    let settings = root.0.join("history.toml");
+    config(
+        &settings,
+        &db,
+        &[(&fixture.id, &fixture.server.origin, &token)],
+    )?;
+    let mut archive = start_archive(&settings, true)?;
+    let mut items = Vec::new();
+    for seq in 1..=100 {
+        let mut item = event(&fixture.id, seq, EventKind::WorkflowLog)?;
+        item.aggregate_id = "same-run".into();
+        item.payload = json!({"text": "x".repeat(32 * 1024)});
+        items.push(item);
+    }
+    fixture.page(0, snapshot(items, 1, 100)).await?;
+    assert!(archive.wait().await?.success());
+
+    // The pipe can carry the entire archive. A SQLite sort that copies all
+    // three MiB of JSON into a temporary file exceeds the child's file limit.
+    for args in [
+        &["export", "--format", "jsonl", "--aggregate", "same-run"][..],
+        &["query", "--limit", "100"],
+    ] {
+        let output = command("sh")
+            .args(["-c", r#"ulimit -f 256 && exec "$@""#, "history"])
+            .arg(env!("CARGO_BIN_EXE_cooplet-history"))
+            .args(args)
+            .arg("--db")
+            .arg(&db)
+            .env("SQLITE_TMPDIR", &root.0)
+            .output()?;
+        let jsonl = require_success(output)?;
+        assert_eq!(jsonl.iter().filter(|&&byte| byte == b'\n').count(), 100);
+    }
     Ok(())
 }
 

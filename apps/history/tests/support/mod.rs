@@ -3,6 +3,7 @@ pub mod relay;
 
 use std::{
     fs, io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -155,6 +156,7 @@ pub fn config(path: &Path, db: &Path, sources: &[(&SourceId, &str, &Path)]) -> T
         )?;
     }
     fs::write(path, toml)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
     Ok(())
 }
 

@@ -186,12 +186,12 @@ fn generic_transient_problem(status: StatusCode, body: &[u8]) -> bool {
     let Ok(Value::Object(fields)) = serde_json::from_slice(body) else {
         return false;
     };
-    let cooplet_type = fields
+    // An external problem type may define its own "code" extension.
+    let claims_cooplet = fields
         .get("type")
         .and_then(Value::as_str)
-        .is_some_and(|uri| ErrorCode::ALL.iter().any(|code| code.type_uri() == uri));
-    !fields.contains_key("code")
-        && !cooplet_type
+        .is_some_and(|uri| uri.starts_with("https://cooplet.dev/problems/"));
+    !claims_cooplet
         && fields
             .get("status")
             .is_none_or(|reported| reported.as_u64() == Some(u64::from(status.as_u16())))
