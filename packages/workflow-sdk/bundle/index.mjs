@@ -127,12 +127,13 @@ var WorkflowTransport = class {
 	}
 	async #effectOnce(path, init) {
 		const response = await this.fetch(path, init);
+		const key = response.status === 500 ? new Headers(init.headers).get("Idempotency-Key") : null;
 		return {
 			status: response.status,
-			value: await this.readResponse(response)
+			value: await this.readResponse(response, key)
 		};
 	}
-	async readResponse(response) {
+	async readResponse(response, effectKey) {
 		if (response.status === 204) return null;
 		const contentType = response.headers.get("Content-Type")?.split(";", 1)[0];
 		let body;
@@ -146,11 +147,23 @@ var WorkflowTransport = class {
 			if (contentType !== "application/problem+json" || response.status >= 500) {
 				const error = apiProblem(body, response.status);
 				if (error.interruption || contentType === "application/problem+json" && error.code !== "internal_error") throw error;
+				if (effectKey && contentType === "application/problem+json" && isRecord(body) && isRecord(body.extensions) && typeof body.extensions.operation_id === "string") throw await this.#confirmedInternalError(body.extensions.operation_id, effectKey);
 				throw new ConnectionError("The workflow Node could not confirm the request");
 			}
 			throw apiProblem(body, response.status);
 		}
 		return body;
+	}
+	async #confirmedInternalError(id, key) {
+		let receipt;
+		try {
+			const response = await this.fetch(`${this.runPath}/operations/${segment(id)}`, { headers: { "Idempotency-Key": key } });
+			receipt = await this.readResponse(response);
+		} catch (error) {
+			throw asInterruption(error);
+		}
+		if (isRecord(receipt) && receipt.operation_id === id && receipt.state === "failed" && isRecord(receipt.problem) && receipt.problem.code === "internal_error") return apiProblem(receipt.problem, 500);
+		throw new ConnectionError("The workflow Node could not confirm the request");
 	}
 };
 function jsonRequest(json, key, method = "POST") {

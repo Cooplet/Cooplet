@@ -12,7 +12,7 @@ use utoipa::ToSchema;
 
 use super::{
     Caller, Json, NodeState, OptionalJson, Path,
-    extract::required_key,
+    extract::{idempotency_key, required_key},
     problem::{forbidden, invalid_request, payload_too_large},
     routes::EmptyRequest,
 };
@@ -314,21 +314,26 @@ pub(super) async fn log(
 
 #[utoipa::path(
     get, path = "/v1/workflows/runs/{run_id}/operations/{operation_id}", tag = "Workflows",
-    security(("bearer" = [])), params(("run_id" = RunId, Path), ("operation_id" = OperationId, Path)),
-    responses((status = 200, description = "Authoritative operation outcome", body = OperationView))
+    security(("bearer" = [])), params(("run_id" = RunId, Path), ("operation_id" = OperationId, Path),
+        ("Idempotency-Key" = Option<String>, Header, description = "If supplied, the receipt must match this effect key")),
+    responses((status = 200, description = "Authoritative operation outcome", body = OperationView),
+        (status = 404, description = "No matching workflow operation", body = ProblemDetails, content_type = "application/problem+json"))
 )]
 pub(super) async fn operation(
     State(state): State<NodeState>,
     Caller(caller): Caller,
     Path((run_id, operation_id)): Path<(RunId, OperationId)>,
+    headers: HeaderMap,
 ) -> Result<ResponseJson<OperationView>> {
+    let key = idempotency_key(&headers, false)?.map(str::to_owned);
     let view = read_run(&state, &caller, run_id, move |conn, run_id| {
         let (state, result, error): (String, Option<String>, Option<String>) = conn
             .query_row(
                 "SELECT state, result_json, error_json FROM operations
                  WHERE operation_id = ?1 AND actor_id = ?2
+                   AND (?3 IS NULL OR operation_key = ?3)
                    AND EXISTS (SELECT 1 FROM workflow_runs WHERE run_id = ?2)",
-                params![operation_id.as_str(), run_id.as_str()],
+                params![operation_id.as_str(), run_id.as_str(), key],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?

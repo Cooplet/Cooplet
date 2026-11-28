@@ -4,12 +4,12 @@ use std::{
 };
 
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use super::approvals::{Approvals, NativeRequestId};
 use crate::clients::{
-    AdapterEvent, AdapterEventKind, ApprovalWait, ApprovalWaitKind, BoundedTurnText,
-    ParticipantRuntimeState as State, TurnFinishStatus,
+    AdapterEvent, AdapterEventKind, AdapterEventSender, ApprovalWait, ApprovalWaitKind,
+    BoundedTurnText, ParticipantRuntimeState as State, TurnFinishStatus,
 };
 
 const MAX_TURNS: usize = 16;
@@ -51,7 +51,7 @@ pub(super) struct Observations {
     submitted: Option<Submitted>,
     generation: u64,
     hint: String,
-    events: mpsc::Sender<AdapterEvent>,
+    events: AdapterEventSender,
     snapshots: watch::Sender<Snapshot>,
     sequence: u64,
     deferred: Vec<Deferred>,
@@ -113,7 +113,7 @@ impl Observations {
     pub(super) fn new(
         generation: u64,
         hint: String,
-        events: mpsc::Sender<AdapterEvent>,
+        events: AdapterEventSender,
         snapshots: watch::Sender<Snapshot>,
     ) -> Self {
         Self {
@@ -617,6 +617,7 @@ fn rollout_path(thread: &Value) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use crate::clients::adapter_event_channel;
     use serde_json::json;
 
     use super::*;
@@ -628,7 +629,7 @@ mod tests {
             "text": "x".repeat(MAX_DELIVERY_TEXT_BYTES + 1),
         });
         for (workflow, acknowledged) in [(false, "early"), (true, "other"), (true, "early")] {
-            let (events, _receiver) = mpsc::channel(16);
+            let (events, _receiver) = adapter_event_channel(16);
             let (snapshots, _snapshot) = watch::channel(Snapshot::default());
             let mut observed = Observations::new(1, "attach".into(), events, snapshots);
             observed.bind(&json!({"thread":{"id":"t","status":{"type":"idle"}}}))?;
@@ -656,7 +657,7 @@ mod tests {
                 json!({"type":"userMessage"}),
                 json!({"type":"userMessage","clientId":null}),
             ] {
-                let (events, _receiver) = mpsc::channel(16);
+                let (events, _receiver) = adapter_event_channel(16);
                 let (snapshots, _snapshot) = watch::channel(Snapshot::default());
                 let mut observed = Observations::new(1, "attach".into(), events, snapshots);
                 observed.bind(&json!({"thread":{"id":"t","status":{"type":"idle"}}}))?;

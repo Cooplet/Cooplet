@@ -87,6 +87,42 @@ async fn workflow_queued_native_busy_preserves_the_original_intake_and_deadline(
 }
 
 #[tokio::test]
+async fn workflow_keeps_a_timely_native_result_while_the_journal_is_locked() -> Test {
+    let Some(runtime) = required_runtime().await? else {
+        return Ok(());
+    };
+    let fixture = Fixture::new()?;
+    let workflow = EXISTING_AGENT
+        .replace("MODE", "direct_now")
+        .replace("10_000", "4_000");
+    let (_daemon, client) =
+        start_fixture(&fixture, &runtime, "workflow-held-result", &workflow).await?;
+    let id = start_run(&fixture).await?;
+    marker(&fixture, "native-result-pending").await?;
+
+    let writer = Connection::open_with_flags(
+        fixture.state.join("node.sqlite3"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )?;
+    writer.busy_timeout(Duration::from_secs(5))?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    fs::write(fixture.root.join("work/release-native-result"), b"go")?;
+    sleep(Duration::from_secs(6)).await;
+    writer.execute_batch("ROLLBACK")?;
+    let completed = status_until(&client, &id, "completed").await?;
+    assert_eq!(completed["result"]["text"], "Hello");
+    assert_eq!(
+        fixture
+            .records()?
+            .iter()
+            .filter(|row| row["method"] == "turn/start")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn workflow_direct_native_busy_is_a_known_failure() -> Test {
     let Some(runtime) = required_runtime().await? else {
         return Ok(());

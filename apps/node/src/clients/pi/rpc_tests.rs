@@ -10,9 +10,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use super::super::PiAdapter;
 use super::*;
 use crate::clients::{
-    ClientAdapter, InboundMessage, InboundThreadBatch, InboundThreadPost, ParticipantRuntimeState,
-    PersistedSessionRef, ProcessOwnership, ResolvedAttachment, SessionHandle, SubmitTurnRequest,
-    TurnInput, TurnPurpose, VerifiedAuthor,
+    AdapterEvents, ClientAdapter, InboundMessage, InboundThreadBatch, InboundThreadPost,
+    ParticipantRuntimeState, PersistedSessionRef, ProcessOwnership, ResolvedAttachment,
+    SessionHandle, SubmitTurnRequest, TurnInput, TurnPurpose, VerifiedAuthor,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -90,7 +90,7 @@ fn pipe_pair() -> io::Result<(Sender, Receiver)> {
     ))
 }
 
-fn fixture() -> TestResult<(Session, mpsc::Receiver<AdapterEvent>, Peer)> {
+fn fixture() -> TestResult<(Session, AdapterEvents, Peer)> {
     let (tx, input) = pipe_pair()?;
     let (output, rx) = pipe_pair()?;
     let (errors, drain) = pipe_pair()?;
@@ -107,14 +107,14 @@ fn fixture() -> TestResult<(Session, mpsc::Receiver<AdapterEvent>, Peer)> {
     ))
 }
 
-async fn next(events: &mut mpsc::Receiver<AdapterEvent>) -> TestResult<AdapterEvent> {
+async fn next(events: &mut AdapterEvents) -> TestResult<AdapterEvent> {
     timeout(WAIT, events.recv())
         .await?
         .ok_or_else(|| io::Error::other("Pi event channel closed").into())
 }
 
 async fn completed(
-    events: &mut mpsc::Receiver<AdapterEvent>,
+    events: &mut AdapterEvents,
     first_seq: u64,
     operation: &str,
     status: TurnFinishStatus,

@@ -18,8 +18,8 @@ use super::{
     inbound::InboundDuringWrite,
 };
 use crate::clients::{
-    AdapterEvent, AdapterEventKind, ParticipantRuntimeState, StopOutcome, SubmitOutcome,
-    SubmitTurnRequest, TurnFinishStatus,
+    AdapterEvent, AdapterEventKind, AdapterEventSender, AdapterEvents, ParticipantRuntimeState,
+    StopOutcome, SubmitOutcome, SubmitTurnRequest, TurnFinishStatus, adapter_event_channel,
 };
 
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -42,9 +42,9 @@ impl Session {
         wire: Wire,
         session_id: String,
         fail_fast_window: Duration,
-    ) -> (Self, mpsc::Receiver<AdapterEvent>) {
+    ) -> (Self, AdapterEvents) {
         let (commands, mut requests) = mpsc::channel(8);
-        let (events, event_stream) = mpsc::channel(16);
+        let (events, event_stream) = adapter_event_channel(16);
         let (state, observation) = watch::channel(Observation {
             runtime: ParticipantRuntimeState::Idle,
             prompt_id: None,
@@ -237,7 +237,7 @@ fn closed_submit() -> SubmitOutcome {
 
 struct Actor {
     session_id: String,
-    events: mpsc::Sender<AdapterEvent>,
+    events: AdapterEventSender,
     state: watch::Sender<Observation>,
     event_seq: u64,
     turn: Option<Turn>,

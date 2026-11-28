@@ -6261,6 +6261,15 @@
             "schema": {
               "$ref": "#/components/schemas/OperationId"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "If supplied, the receipt must match this effect key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -6305,7 +6314,7 @@
             }
           },
           "404": {
-            "description": "Resource not found",
+            "description": "No matching workflow operation",
             "content": {
               "application/problem+json": {
                 "schema": {

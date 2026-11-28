@@ -109,6 +109,9 @@ impl TurnWork {
 
         // Process any early terminal event before deciding that an ACK loss is
         // unknown: the same slot can contain independently correlated proof.
+        if !matches!(outcome, SubmitOutcome::Accepted { .. }) {
+            live.drain_terminal_events().await;
+        }
         let approval = if matches!(
             outcome,
             SubmitOutcome::AwaitingApproval(_) | SubmitOutcome::Unknown(_)
@@ -183,6 +186,10 @@ impl TurnWork {
                 } => None,
             };
             if let Some(reason) = reason {
+                live.drain_terminal_events().await;
+                if ops.workflow_turn_is_settled(&operation.id).await? {
+                    return Ok(TurnDispatch::Settled);
+                }
                 break reason;
             }
         };

@@ -357,12 +357,18 @@ cooplet workflow resume "$run_id"
 Only interrupted runs with verified process cleanup can resume. Cancel stops
 the worker and its managed ephemeral agents. Resume keeps the original input
 and run ID. As it reaches each step, it looks up the saved value by key in
-SQLite and re-enters the callback if the step was unfinished. Within a callback, keep step keys and the order of SDK
-effects stable. A recorded agent result is reused even if the worker stopped
-before the step was saved. When Cooplet cannot establish whether it submitted
+SQLite and re-enters the callback if the step was unfinished. Keep step keys
+and the order of SDK effects stable. If the worker stopped before saving the
+step, the same effect returns its recorded result or throws its recorded error.
+When Cooplet cannot establish whether it submitted
 or completed an effect, it reports `delivery_unknown` and does not repeat it.
 Your own filesystem changes or calls to external services need their own
 idempotency guarantees.
+
+For agent turns, `timeout_ms` limits how long the adapter waits for a result.
+If it accepts a matching result before that deadline, the operation stays
+pending until SQLite records it. The step then receives that result even if
+the agent has since exited.
 
 A local workflow's `ask()` goes to the Node operator. A Hub-launched run asks
 the initiating principal's verified Hub mailbox. A workflow can run without an

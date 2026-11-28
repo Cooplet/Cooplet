@@ -119,10 +119,11 @@ export class WorkflowTransport {
 
   async #effectOnce(path: string, init: RequestInit): Promise<{ status: number; value: unknown }> {
     const response = await this.fetch(path, init);
-    return { status: response.status, value: await this.readResponse(response) };
+    const key = response.status === 500 ? new Headers(init.headers).get('Idempotency-Key') : null;
+    return { status: response.status, value: await this.readResponse(response, key) };
   }
 
-  async readResponse(response: Response): Promise<unknown> {
+  async readResponse(response: Response, effectKey?: string | null): Promise<unknown> {
     if (response.status === 204) {
       return null;
     }
@@ -145,11 +146,43 @@ export class WorkflowTransport {
         ) {
           throw error;
         }
+        if (
+          effectKey &&
+          contentType === 'application/problem+json' &&
+          isRecord(body) &&
+          isRecord(body.extensions) &&
+          typeof body.extensions.operation_id === 'string'
+        ) {
+          throw await this.#confirmedInternalError(body.extensions.operation_id, effectKey);
+        }
         throw new ConnectionError('The workflow Node could not confirm the request');
       }
       throw apiProblem(body, response.status);
     }
     return body;
+  }
+
+  async #confirmedInternalError(id: string, key: string): Promise<WorkflowError> {
+    // Only the scoped receipt for this exact effect can turn a 500 into a checkpoint.
+    let receipt: unknown;
+    try {
+      const response = await this.fetch(`${this.runPath}/operations/${segment(id)}`, {
+        headers: { 'Idempotency-Key': key },
+      });
+      receipt = await this.readResponse(response);
+    } catch (error) {
+      throw asInterruption(error);
+    }
+    if (
+      isRecord(receipt) &&
+      receipt.operation_id === id &&
+      receipt.state === 'failed' &&
+      isRecord(receipt.problem) &&
+      receipt.problem.code === 'internal_error'
+    ) {
+      return apiProblem(receipt.problem, 500);
+    }
+    throw new ConnectionError('The workflow Node could not confirm the request');
   }
 }
 

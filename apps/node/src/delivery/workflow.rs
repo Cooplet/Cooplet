@@ -34,6 +34,12 @@ use super::{
 
 const WORKFLOW_MESSAGE_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 
+enum WorkflowClaim {
+    Ready,
+    Unavailable,
+    Restore,
+}
+
 pub(crate) fn validate_prompt_attachments(
     prompt: &str,
     attachments: &[AttachmentRef],
@@ -443,30 +449,44 @@ impl DeliveryService {
         let op = envelope.operation();
         let queue_id = item.queue_id;
         let deadline = item.deadline;
-        let claim = self.operations.finalize({
+        let claim = self.operations.reserve_native(true, {
             let op = op.clone();
             let access = access.clone();
             let participant = participant.clone();
             let admission = admission.clone();
-            move |tx| {
+            move |tx, recovering| {
                 let now = crate::now_ms().map_err(NodeError::from)?;
+                if recovering && op.owns_pending(tx, participant.as_str())? {
+                    let dispatched: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM intake_queue WHERE queue_id = ?1
+                         AND message_id = ?2 AND participant_id = ?3 AND payload_envelope = ?4
+                         AND state = 'dispatched')",
+                        params![queue_id, item.message_id.as_str(), participant.as_str(), item.envelope],
+                        |row| row.get(0),
+                    )?;
+                    if dispatched {
+                        // This slot still owns admission and has made no native call.
+                        // Rearm the same item, including its original deadline.
+                        return Ok(WriteOutcome::new(WorkflowClaim::Restore));
+                    }
+                }
                 if admission.is_expired() || now >= item.deadline {
-                    return Ok(WriteOutcome::new(false));
+                    return Ok(WriteOutcome::new(WorkflowClaim::Unavailable));
                 }
                 if let Err(error) = access.require_active(tx, now) {
                     if error.code() == ErrorCode::Unauthorized {
-                        return Ok(WriteOutcome::new(false));
+                        return Ok(WriteOutcome::new(WorkflowClaim::Unavailable));
                     }
                     return Err(error.into());
                 }
                 verify_owned(tx, &access.run_id, &participant)?;
-                if !matches!(op.lookup_state(tx)?, ReceiptLookup::Pending { id, .. } if id == op.id.as_str()) {
-                    return Ok(WriteOutcome::new(false));
+                if !op.owns_pending(tx, participant.as_str())? {
+                    return Ok(WriteOutcome::new(WorkflowClaim::Unavailable));
                 }
                 if !super::queue::still_live(tx, &item.attachments, now)? {
                     let notice = finish_queued_problem(tx, &op.id, item.queue_id, &access.run_id, now, "cancelled",
                         &unavailable("attachment_unavailable", "An attachment expired before turn admission"))?;
-                    return Ok(WriteOutcome::with_events(false, vec![notice]));
+                    return Ok(WriteOutcome::with_events(WorkflowClaim::Unavailable, vec![notice]));
                 }
                 let updated = tx.execute(
                     "UPDATE intake_queue SET state = 'dispatched', dispatched_at_ms = ?4
@@ -474,15 +494,24 @@ impl DeliveryService {
                        AND EXISTS(SELECT 1 FROM participants WHERE participant_id = ?3 AND generation = ?5 AND state = 'idle')",
                     params![item.queue_id, item.envelope, participant.as_str(), now, generation],
                 )?;
-                Ok(WriteOutcome::new(updated == 1))
+                Ok(WriteOutcome::new(if updated == 1 { WorkflowClaim::Ready } else { WorkflowClaim::Unavailable }))
             }
         }).await;
-        if !claim? {
-            slot.release_without_wakeup();
-            if admission.is_expired() {
-                self.expire_workflow_queue(op.id.clone()).await;
+        match claim? {
+            WorkflowClaim::Ready => (),
+            WorkflowClaim::Restore => {
+                self.requeue_workflow_turn(&access, &op, queue_id, deadline)
+                    .await?;
+                slot.release_without_wakeup();
+                return Ok(true);
             }
-            return self.persisted_idle(&participant, generation).await;
+            WorkflowClaim::Unavailable => {
+                slot.release_without_wakeup();
+                if admission.is_expired() {
+                    self.expire_workflow_queue(op.id.clone()).await;
+                }
+                return self.persisted_idle(&participant, generation).await;
+            }
         }
 
         self.stop_workflow_queue_deadline(&op.id);

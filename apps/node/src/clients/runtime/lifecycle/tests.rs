@@ -222,6 +222,35 @@ async fn service(adapter: Arc<ProbeAdapter>) -> TestResult<(AgentService, OpenNo
 }
 
 #[tokio::test]
+async fn native_reservation_recovers_committed_and_rolled_back_writes() -> TestResult {
+    let (service, node, _scratch) = service(Arc::new(ProbeAdapter::default())).await?;
+    let book = &service.0.operations;
+    for (key, end, committed) in [
+        ("committed-reservation", "COMMIT", true),
+        ("discarded-reservation", "ROLLBACK", false),
+    ] {
+        let participant = ParticipantId::generate()?;
+        let op = book.prepare("workflow", key, SPAWN, &participant)?;
+        let recovered = book
+            .reserve_native(true, move |tx, recovering| {
+                if recovering {
+                    return Ok(WriteOutcome::new(Some(
+                        op.owns_pending(tx, participant.as_str())?,
+                    )));
+                }
+                op.reserve(tx, 1, Some(participant.as_str()))?;
+                // Either outcome makes the writer's subsequent COMMIT return an error.
+                tx.execute_batch(end)?;
+                Ok(WriteOutcome::new(None))
+            })
+            .await?;
+        assert_eq!(recovered, Some(committed));
+    }
+    node.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn launch_preflight_accepts_capabilities_made_available_by_discovery() -> TestResult {
     let adapter = Arc::new(ProbeAdapter::default());
     let (service, node, _scratch) = service(adapter.clone()).await?;

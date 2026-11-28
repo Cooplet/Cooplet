@@ -365,6 +365,52 @@ it('does not turn an HTTP error reading an admitted operation into a durable fai
   ]);
 });
 
+it.each(['saved', 'no receipt', 'wrong key'])(
+  'verifies a replayed internal error before checkpointing (%s)',
+  async (outcome) => {
+    const id = 'op_00000000000000000000000002';
+    const headers = { 'Content-Type': 'application/problem+json' };
+    const problem = { code: 'internal_error', detail: 'Confirmed failure opening the agent' };
+    const seen = mockNode((request) => {
+      const path = request.url.pathname;
+      if (path.endsWith('/agents')) {
+        expect(request.headers.get('Idempotency-Key')).toBe(keyA0);
+        return Response.json(
+          { ...problem, extensions: outcome === 'no receipt' ? {} : { operation_id: id } },
+          { status: 500, headers },
+        );
+      }
+      if (path === `${runPath}/operations/${id}`) {
+        expect(request.headers.get('Idempotency-Key')).toBe(keyA0);
+        return outcome === 'saved'
+          ? Response.json({ operation_id: id, state: 'failed', problem })
+          : Response.json(
+              { code: 'not_found', detail: 'No matching receipt' },
+              { status: 404, headers },
+            );
+      }
+      return initial(request) ?? empty();
+    });
+    const result = await runWorkflow(session(), {
+      run: (ctx) => ctx.step('a', (s) => s.agents.spawn({ client_kind: 'pi' })),
+    });
+    const writes = seen.filter((request) => request.method === 'POST').map(requestJson);
+    if (outcome === 'saved') {
+      expect(result).toEqual({ exitCode: 1, diagnostic: problem.detail });
+      expect(writes).toContainEqual({
+        phase: 'failed',
+        step_key: 'a',
+        result_json: { code: problem.code, message: problem.detail },
+      });
+    } else {
+      expect(result.exitCode).toBe(75);
+      expect(writes.some((body) => body.phase === 'failed' || body.status === 'failed')).toBe(
+        false,
+      );
+    }
+  },
+);
+
 it.each(['started', 'completed', 'failed', 'finish'])(
   'keeps the run resumable when %s cannot be recorded',
   async (phase) => {

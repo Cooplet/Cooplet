@@ -721,6 +721,17 @@ async fn app_server_fixture() -> Test {
                     .await?;
                     continue;
                 }
+                if mode == "workflow-held-result" {
+                    fs::write(cwd.join("native-result-pending"), b"ready")?;
+                    wait_for_fixture_release(&cwd, "release-native-result").await?;
+                    send(
+                        &mut ws,
+                        json!({"method":"turn/started","params":{
+                            "threadId":native_thread, "turn":{"id":"t"}
+                        }}),
+                    )
+                    .await?;
+                }
                 let turn_id = if matches!(mode.as_str(), "workflow" | "workflow-queue") {
                     format!("workflow-turn-{turn_count}")
                 } else {

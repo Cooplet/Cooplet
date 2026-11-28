@@ -6,7 +6,7 @@ use std::{
 
 use cooplet_platform::AdmissionGuard;
 use cooplet_protocol::{
-    ErrorCode, OperationId, ProblemDetails, canonical_sha256, validate_idempotency_key,
+    ErrorCode, OperationId, ProblemDetails, RunId, canonical_sha256, validate_idempotency_key,
 };
 use cooplet_storage::{DbActor, ReadPool, StorageError, WriteError, WriteFailure, WriteOutcome};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -365,6 +365,30 @@ impl OperationBook {
             .await?
     }
 
+    /// Keep the native-effect lease while resolving an ambiguous reservation.
+    /// On recovery the transaction must recognize its own committed reservation
+    /// before attempting a fresh admission. Native I/O happens after this returns.
+    pub(crate) async fn reserve_native<T, F>(&self, recover: bool, reserve: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(
+                &Transaction<'_>,
+                bool,
+            ) -> std::result::Result<WriteOutcome<T>, WriteError<NodeError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let reserve = Arc::new(reserve);
+        let initial = reserve.clone();
+        match self.db.write(move |tx| initial(tx, false)).await {
+            Err(WriteFailure::Storage(
+                StorageError::CommitFailed(_) | StorageError::WriteOutcomeUnknown,
+            )) if recover => self.record_proof(move |tx| reserve(tx, true)).await,
+            result => result.map_err(Into::into),
+        }
+    }
+
     /// Retain an observed outcome while waiting for the local journal.
     /// The transaction must be idempotent across an ambiguous commit.
     pub(crate) async fn record_proof<T, F>(&self, write: F) -> Result<T>
@@ -437,6 +461,13 @@ impl OperationBook {
 }
 
 impl Operation {
+    pub(crate) fn owns_pending(&self, conn: &Connection, resource: &str) -> Result<bool> {
+        Ok(
+            matches!(self.lookup_state(conn)?, ReceiptLookup::Pending { id, resource_id: Some(owner) }
+            if id == self.id.as_str() && owner == resource),
+        )
+    }
+
     pub fn lookup(&self, conn: &Connection) -> Result<Option<Value>> {
         self.lookup_state(conn)?.into_result(&self.id)
     }
@@ -474,7 +505,17 @@ impl Operation {
         match state.as_str() {
             "accepted" | "in_progress" => Ok(ReceiptLookup::Pending { id, resource_id }),
             "succeeded" => decode(value).map(ReceiptLookup::Succeeded),
-            "failed" => Ok(ReceiptLookup::Failed(NodeError(Box::new(decode(error)?)))),
+            "failed" => {
+                let mut problem = NodeError(Box::new(decode(error)?));
+                if problem.code() == ErrorCode::InternalError
+                    && RunId::parse(&self.actor_id).is_ok()
+                {
+                    // A workflow can verify this terminal failure against its own
+                    // effect key, even if the original HTTP response was lost.
+                    problem = problem.with_extension("operation_id", id);
+                }
+                Ok(ReceiptLookup::Failed(problem))
+            }
             "unknown" => {
                 let problem = error
                     .map(|error| decode(Some(error)).map(|details| NodeError(Box::new(details))))
@@ -653,6 +694,33 @@ mod tests {
     use cooplet_protocol::RequestId;
 
     use super::*;
+
+    #[test]
+    fn replayed_internal_failure_identifies_the_committed_workflow_operation()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(crate::storage::MIGRATIONS[0].sql)?;
+        let mut op = Operation {
+            id: OperationId::generate()?,
+            actor_id: RunId::generate()?.to_string(),
+            key: "spawn".into(),
+            kind: "workflow.agent.spawn",
+            hash: canonical_sha256(&"input")?,
+            bridge_origin: None,
+        };
+        let original_id = op.id.clone();
+        let tx = db.transaction()?;
+        op.reserve(&tx, 1, None)?;
+        op.fail(&tx, 2, &NodeError::new(ErrorCode::InternalError, "Failed"))?;
+        tx.commit()?;
+
+        op.id = OperationId::generate()?;
+        let ReceiptLookup::Failed(problem) = op.lookup_state(&db)? else {
+            return Err("Expected a saved failure".into());
+        };
+        assert_eq!(problem.0.extensions["operation_id"], original_id.as_str());
+        Ok(())
+    }
 
     #[test]
     fn problem_budget_preserves_ids_and_reserves_room_for_request_id()

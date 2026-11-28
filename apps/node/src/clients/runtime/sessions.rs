@@ -7,7 +7,7 @@ use cooplet_protocol::{ParticipantId, ParticipantState};
 use cooplet_storage::WriteOutcome;
 use futures_util::FutureExt;
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::now_ms;
 use crate::{
@@ -20,8 +20,9 @@ use super::{
     state::{ApprovalSource, RuntimeStateChange, enter_awaiting_approval, set_runtime_state},
 };
 use crate::clients::{
-    AdapterCapabilities, AdapterEvent, AdapterEventKind, ClientAdapter, ParticipantRuntimeState,
+    AdapterCapabilities, AdapterEventKind, AdapterEvents, ClientAdapter, ParticipantRuntimeState,
     SessionHandle, SubmitOutcome, SubmitTurnRequest, TurnFinishStatus, TurnPurpose,
+    event_stream::TerminalProgress,
 };
 
 const MAX_EARLY_EVENTS: usize = 256;
@@ -44,6 +45,7 @@ pub struct LiveSession {
     wakeup: Option<QueueWakeup>,
     disconnected: watch::Sender<()>,
     workflow_operations: OnceLock<OperationBook>,
+    terminal_progress: OnceLock<TerminalProgress>,
 }
 
 struct SessionState {
@@ -223,11 +225,23 @@ impl LiveSession {
             }),
             disconnected: watch::channel(()).0,
             workflow_operations: OnceLock::new(),
+            terminal_progress: OnceLock::new(),
         }
     }
 
-    pub(super) fn set_workflow_operations(&self, operations: OperationBook) {
+    pub(super) fn set_workflow_operations(
+        &self,
+        operations: OperationBook,
+        progress: TerminalProgress,
+    ) {
+        let _ = self.terminal_progress.set(progress);
         let _ = self.workflow_operations.set(operations);
+    }
+
+    pub(crate) async fn drain_terminal_events(&self) {
+        if let Some(progress) = self.terminal_progress.get() {
+            progress.drain().await;
+        }
     }
 
     pub(crate) fn workflow_disconnect(&self) -> watch::Receiver<()> {
@@ -511,6 +525,11 @@ impl SubmitSlot {
         if !still_live {
             return SubmitOutcome::Unavailable("session closed before submit".into());
         }
+        if let Some(progress) = self.live.terminal_progress.get() {
+            progress.set_workflow(
+                (self.purpose == TurnPurpose::Workflow).then(|| request.admission.clone()),
+            );
+        }
         self.native_started = true;
         let admission = request.admission.clone();
         let started = AtomicBool::new(false);
@@ -753,19 +772,19 @@ impl Drop for SubmitSlot {
 pub(super) async fn run_events(
     service: Weak<Service>,
     live: Arc<LiveSession>,
-    mut events: mpsc::Receiver<AdapterEvent>,
+    mut events: AdapterEvents,
     mut disconnected: watch::Receiver<()>,
 ) {
     loop {
         let event = tokio::select! {
             biased;
             _ = disconnected.changed() => return,
-            event = events.recv() => event,
+            event = events.recv_for_runtime() => event,
         };
         let Some(service) = service.upgrade() else {
             return;
         };
-        let Some(event) = event else {
+        let Some((event, timely_terminal)) = event else {
             mark_unknown(&service, &live, "event_stream_closed").await;
             return;
         };
@@ -806,6 +825,9 @@ pub(super) async fn run_events(
             }
         };
         if !live.observe(event.event_seq, current.is_some() || reason.is_some()) {
+            if timely_terminal {
+                events.handled_terminal(event.event_seq);
+            }
             continue;
         }
         if let Some(reason) = reason {
@@ -839,7 +861,7 @@ pub(super) async fn run_events(
                 status,
                 text,
                 structured,
-            } => Some(DeferredTurnCompletion {
+            } if timely_terminal => Some(DeferredTurnCompletion {
                 native_turn_id,
                 operation_key,
                 status,
@@ -858,6 +880,9 @@ pub(super) async fn run_events(
             && live.state() != ParticipantState::Unknown
         {
             live.workflow_complete(completion).await;
+        }
+        if timely_terminal {
+            events.handled_terminal(event.event_seq);
         }
         live.wake_if_idle();
     }

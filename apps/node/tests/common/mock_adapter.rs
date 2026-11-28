@@ -18,11 +18,12 @@ use std::{
 
 use cooplet_node::{
     clients::{
-        AdapterCapabilities, AdapterConfig, AdapterEvent, AdapterEventKind, ApprovalDecision,
-        ApprovalRespondOutcome, ClientAdapter, DiscoveryReport, EffectiveAgentOptions,
-        NativeSessionKey, OpenedSession, ParticipantRuntimeState, PersistedSessionRef,
-        ProcessOwnership, SessionHandle, SessionInspection, SessionOpenMode, SessionOpenRequest,
-        StopMode, StopOutcome, SubmitOutcome, SubmitTurnRequest, TuiAttachPlan,
+        AdapterCapabilities, AdapterConfig, AdapterEvent, AdapterEventKind, AdapterEventSender,
+        ApprovalDecision, ApprovalRespondOutcome, ClientAdapter, DiscoveryReport,
+        EffectiveAgentOptions, NativeSessionKey, OpenedSession, ParticipantRuntimeState,
+        PersistedSessionRef, ProcessOwnership, SessionHandle, SessionInspection, SessionOpenMode,
+        SessionOpenRequest, StopMode, StopOutcome, SubmitOutcome, SubmitTurnRequest, TuiAttachPlan,
+        adapter_event_channel,
     },
     error::{NodeError, Result},
 };
@@ -69,7 +70,7 @@ pub struct MockSession {
 
 struct MockNative {
     event_seq: AtomicU64,
-    events: Mutex<Option<mpsc::Sender<AdapterEvent>>>,
+    events: Mutex<Option<AdapterEventSender>>,
 }
 
 pub struct MockSubmit {
@@ -312,7 +313,7 @@ impl ClientAdapter for MockAdapter {
                 process_identity: None,
                 adapter_binding: adapter_binding.clone(),
             };
-            let (sender, events) = mpsc::channel(64);
+            let (sender, events) = adapter_event_channel(64);
             let session = MockSession {
                 target: target.clone(),
                 template_id: request.template_id,

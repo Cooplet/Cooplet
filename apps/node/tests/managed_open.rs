@@ -18,6 +18,7 @@ use cooplet_node::{
         NativeSessionKey, OpenedSession, ParticipantRuntimeState, ParticipantView,
         PersistedSessionRef, ProcessOwnership, SessionHandle, SessionInspection, SessionOpenMode,
         SessionOpenRequest, StopMode, StopOutcome, SubmitOutcome, SubmitTurnRequest, TuiAttachPlan,
+        adapter_event_channel,
     },
     config::{NodeConfig, operator_path},
     daemon::Node,
@@ -29,7 +30,6 @@ use cooplet_storage::ReadPool;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -283,7 +283,7 @@ impl ClientAdapter for ManagedAdapter {
                 process_identity: Some(launched.identity),
                 adapter_binding: adapter_binding.clone(),
             };
-            let (event_sender, events) = mpsc::channel(4);
+            let (event_sender, events) = adapter_event_channel(4);
             let handle =
                 SessionHandle::new((launched.stdin, launched.stdout, event_sender), target);
             Ok(OpenedSession {

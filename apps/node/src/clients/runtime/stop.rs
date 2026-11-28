@@ -194,10 +194,27 @@ impl AgentService {
         let write_op = op.clone();
         let write_admission = admission.cloned();
         let write_access = workflow.as_ref().map(|(access, _)| access.clone());
+        let reserved_generation = std::sync::OnceLock::new();
         let reserve = self
             .0
-            .db
-            .write(move |tx| -> WriteResult<_> {
+            .operations
+            .reserve_native(workflow.is_some(), move |tx, recovering| -> WriteResult<_> {
+                if recovering {
+                    if let Some(result) = write_op.lookup_state(tx)?.terminal() {
+                        return Ok(WriteOutcome::new(Reservation::Replay(result?)));
+                    }
+                    if write_op.owns_pending(tx, id.as_str())? {
+                        let row = load_participant(tx, &id)?.ok_or_else(not_found)?;
+                        if row.state != ParticipantState::Stopping
+                            || reserved_generation.get() != Some(&row.generation)
+                        {
+                            return Err(unknown("stop_generation_changed").into());
+                        }
+                        // Credentials are already revoked. The lease that began
+                        // this stop still owes transport and process cleanup.
+                        return Ok(WriteOutcome::new(Reservation::New(StopWork::Disconnect(Box::new(row)))));
+                    }
+                }
                 let access = &write_access;
                 if let Some(access) = access {
                     access.require_active(tx, now_ms().map_err(NodeError::from)?)?;
@@ -259,7 +276,7 @@ impl AgentService {
                         Some((row.id.clone(), row.generation)),
                     )
                 } else if request.cancel_turn_only {
-                    let live = live
+                    let live = live.as_ref()
                         .filter(|live| {
                             live.generation() == row.generation
                                 && live.state() != ParticipantState::Unknown
@@ -268,6 +285,7 @@ impl AgentService {
                                     ParticipantState::Unknown | ParticipantState::Stopped
                                 )
                         })
+                        .cloned()
                         .ok_or_else(|| busy("no_live_session", true))?;
                     StopWork::Cancel(row.state, live)
                 } else if row.state == ParticipantState::Stopped {
@@ -295,6 +313,7 @@ impl AgentService {
                             &mut events,
                         )?;
                     }
+                    let _ = reserved_generation.set(row.generation);
                     StopWork::Disconnect(Box::new(row))
                 };
                 write_op.reserve(tx, now, Some(id.as_str()))?;

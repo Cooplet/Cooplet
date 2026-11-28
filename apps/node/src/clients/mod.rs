@@ -3,6 +3,7 @@
 pub mod agy;
 mod binding;
 pub mod codex;
+mod event_stream;
 mod pi;
 mod registry;
 mod runtime;
@@ -11,6 +12,7 @@ mod turn_input;
 
 pub use binding::*;
 pub use cooplet_protocol::{ApprovalAction, ApprovalDecision, ApprovalWait, ApprovalWaitKind};
+pub use event_stream::{AdapterEventSender, AdapterEvents, adapter_event_channel};
 pub use pi::PiAdapter;
 pub use registry::AdapterRegistry;
 pub use runtime::*;
@@ -38,7 +40,6 @@ use cooplet_protocol::{ErrorCode, MessageId, ParticipantId, ParticipantState};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
-use tokio::sync::mpsc;
 use utoipa::ToSchema;
 
 use crate::error::{NodeError, Result};
@@ -256,7 +257,7 @@ pub struct OpenedSession {
     pub capabilities: AdapterCapabilities,
     pub initial_state: ParticipantRuntimeState,
     pub adapter_binding: Value,
-    pub events: mpsc::Receiver<AdapterEvent>,
+    pub events: AdapterEvents,
 }
 
 #[derive(Clone, Debug)]

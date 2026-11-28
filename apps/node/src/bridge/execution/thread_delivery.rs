@@ -503,7 +503,7 @@ mod tests {
     use cooplet_protocol::{DeliveryMode, ParticipantId, RequestId, ThreadId};
     use futures_util::future::BoxFuture;
     use serde_json::json;
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::watch;
 
     use super::*;
     use crate::{
@@ -584,7 +584,7 @@ mod tests {
                     process_identity: None,
                     adapter_binding: json!({}),
                 };
-                let (_tx, rx) = mpsc::channel(4);
+                let (_tx, rx) = crate::clients::adapter_event_channel(4);
                 Ok(OpenedSession {
                     native_key,
                     process_ownership: ProcessOwnership::Attached,

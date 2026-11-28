@@ -29,7 +29,8 @@ use super::{
     events::{Observations, ProtocolResult, Snapshot, SubmittedInput, native_id},
 };
 use crate::clients::{
-    AdapterEvent, ApprovalDecision, ApprovalWait, ParticipantRuntimeState as State,
+    AdapterEvents, ApprovalDecision, ApprovalWait, ParticipantRuntimeState as State,
+    adapter_event_channel,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -171,13 +172,9 @@ impl Drop for Session {
 }
 
 impl Session {
-    pub(super) fn start(
-        wire: Wire,
-        generation: u64,
-        hint: String,
-    ) -> (Self, mpsc::Receiver<AdapterEvent>) {
+    pub(super) fn start(wire: Wire, generation: u64, hint: String) -> (Self, AdapterEvents) {
         let (requests, commands) = mpsc::channel(MAX_PENDING);
-        let (event_tx, events) = mpsc::channel(128);
+        let (event_tx, events) = adapter_event_channel(128);
         let (stop, stopping) = watch::channel(());
         let (snapshots, snapshot) = watch::channel(Snapshot::default());
         let observations = Observations::new(generation, hint, event_tx, snapshots);

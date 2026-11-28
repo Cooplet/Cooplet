@@ -3,7 +3,7 @@ use std::{error::Error, io, time::Duration};
 use cooplet_platform::AdmissionGuard;
 use cooplet_protocol::{BlobId, MessageId, ParticipantId, ThreadId};
 use futures_util::{SinkExt, StreamExt};
-use tokio::{net::UnixStream, sync::mpsc, time::timeout};
+use tokio::{net::UnixStream, time::timeout};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{Message, protocol::Role},
@@ -11,8 +11,9 @@ use tokio_tungstenite::{
 
 use super::*;
 use crate::clients::{
-    AdapterEvent, AdapterEventKind, ApprovalAction, ApprovalWaitKind, InboundMessage,
-    InboundThreadBatch, InboundThreadPost, ResolvedAttachment, TurnFinishStatus, VerifiedAuthor,
+    AdapterEvent, AdapterEventKind, AdapterEvents, ApprovalAction, ApprovalWaitKind,
+    InboundMessage, InboundThreadBatch, InboundThreadPost, ResolvedAttachment, TurnFinishStatus,
+    VerifiedAuthor,
 };
 
 type Test<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -69,10 +70,7 @@ impl Peer {
     }
 }
 
-async fn live(
-    revision: Option<u64>,
-    schema: bool,
-) -> Test<(Peer, SessionHandle, mpsc::Receiver<AdapterEvent>)> {
+async fn live(revision: Option<u64>, schema: bool) -> Test<(Peer, SessionHandle, AdapterEvents)> {
     let (client, server) = UnixStream::pair()?;
     let (session, events) = Session::start(
         WebSocketStream::from_raw_socket(client, Role::Client, None).await,
@@ -197,13 +195,13 @@ fn cancel_turn() -> StopMode {
     }
 }
 
-async fn next(events: &mut mpsc::Receiver<AdapterEvent>) -> Test<AdapterEvent> {
+async fn next(events: &mut AdapterEvents) -> Test<AdapterEvent> {
     Ok(timeout(LIMIT, events.recv())
         .await?
         .ok_or_else(|| io::Error::other("event stream closed"))?)
 }
 
-async fn completion(events: &mut mpsc::Receiver<AdapterEvent>) -> Test<AdapterEventKind> {
+async fn completion(events: &mut AdapterEvents) -> Test<AdapterEventKind> {
     loop {
         let AdapterEvent { kind, .. } = next(events).await?;
         if matches!(kind, AdapterEventKind::TurnCompleted { .. }) {
@@ -543,7 +541,7 @@ async fn admission_interrupt_and_provider_failure_follow_native_state() -> Test 
     Ok(())
 }
 
-async fn approval(events: &mut mpsc::Receiver<AdapterEvent>) -> Test<String> {
+async fn approval(events: &mut AdapterEvents) -> Test<String> {
     loop {
         if let AdapterEventKind::ApprovalRequested(wait) = next(events).await?.kind {
             return Ok(wait

@@ -634,7 +634,7 @@ impl AgentService {
             mode,
             self.0.queue_wakeup.get().cloned(),
         ));
-        live.set_workflow_operations(self.0.operations.clone());
+        live.set_workflow_operations(self.0.operations.clone(), opened.events.progress());
         let event_stop = live.event_stop();
         let quiescing = {
             let mut sessions = lock(&self.0.sessions);
@@ -744,11 +744,37 @@ impl AgentService {
         let op = operation.clone();
         let access = workflow.map(|intent| intent.access.clone());
         let mode = workflow.map(|intent| intent.mode);
-        self.0.db.write(move |tx| -> WriteResult<_> {
+        self.0.operations.reserve_native(workflow.is_some(), move |tx, recovering| -> WriteResult<_> {
+            if recovering && op.owns_pending(tx, id.as_str())? {
+                let starting: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM participants WHERE participant_id = ?1
+                     AND generation = ?2 AND state = 'starting' AND runtime_pid IS NULL)",
+                    params![id.as_str(), generation], |row| row.get(0),
+                )?;
+                if starting {
+                    // The mutation lease still owns this generation. Revocation
+                    // after reservation takes the ordinary pre-launch rollback path.
+                    if let Some(access) = &access
+                        && let Err(error) = access.require_active(tx, now_ms().map_err(NodeError::from)?)
+                    {
+                        if error.code() != ErrorCode::Unauthorized {
+                            return Err(error.into());
+                        }
+                        if let Some(admission) = &admission {
+                            admission.expire();
+                        }
+                    }
+                    return Ok(WriteOutcome::new(None));
+                }
+            }
             if let Some(access) = &access {
                 access.require_active(tx, now_ms().map_err(NodeError::from)?)?;
             }
-            if mode != Some(WorkflowOpenMode::Reopen) {
+            if mode == Some(WorkflowOpenMode::Reopen) {
+                if !op.owns_pending(tx, id.as_str())? {
+                    return Err(unknown("workflow_reopen_unconfirmed").into());
+                }
+            } else {
                 let receipt = op.lookup_state(tx)?;
                 if !matches!(receipt, ReceiptLookup::Missing) {
                     return Ok(WriteOutcome::new(Some(receipt)));
@@ -766,9 +792,9 @@ impl AgentService {
                 return Err(admission_expired().into());
             }
             let core = CoreBinding {
-                overrides,
-                frozen_instructions,
-                lifecycle_block: Some(LifecycleBlock { kind: LifecycleBlockKind::SpawnUncertain, boot_id }),
+                overrides: overrides.clone(),
+                frozen_instructions: frozen_instructions.clone(),
+                lifecycle_block: Some(LifecycleBlock { kind: LifecycleBlockKind::SpawnUncertain, boot_id: boot_id.clone() }),
                 ..CoreBinding::default()
             };
             if let Some(previous_generation) = resume {
@@ -807,7 +833,7 @@ impl AgentService {
                 op.reserve(tx, now, Some(id.as_str()))?;
             }
             Ok(WriteOutcome::new(None))
-        }).await.map_err(Into::into)
+        }).await
     }
 
     async fn start_open(
@@ -819,6 +845,9 @@ impl AgentService {
         admission: Option<&AdmissionGuard>,
         mut closing: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<(OpenedSession, ParticipantState)> {
+        if admission.is_some_and(AdmissionGuard::is_expired) {
+            return Err(admission_expired());
+        }
         let state_dir = self.0.config.state_dir.clone();
         let prep_key = key.clone();
         let prep_cred = credential.clone();
