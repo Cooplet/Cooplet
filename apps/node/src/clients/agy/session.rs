@@ -259,11 +259,19 @@ enum TurnText {
 }
 
 impl TurnText {
-    fn new(operation_key: &str) -> Self {
-        if crate::clients::is_workflow_turn(operation_key) {
-            Self::Workflow(crate::clients::BoundedTurnText::default())
-        } else {
-            Self::Delivery(String::new())
+    fn new(purpose: crate::clients::TurnPurpose) -> Self {
+        match purpose {
+            crate::clients::TurnPurpose::Workflow => {
+                Self::Workflow(crate::clients::BoundedTurnText::default())
+            }
+            crate::clients::TurnPurpose::Delivery => Self::Delivery(String::new()),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Delivery(text) => text.clear(),
+            Self::Workflow(text) => *text = crate::clients::BoundedTurnText::default(),
         }
     }
 
@@ -386,7 +394,7 @@ impl Actor {
                 self.turn = Some(Turn {
                     id,
                     first_write: pending.started.clone(),
-                    text: TurnText::new(&request.operation_key),
+                    text: TurnText::new(request.purpose),
                     operation_key: request.operation_key,
                     cancellation: None,
                 });
@@ -542,7 +550,7 @@ impl Actor {
             },
             Err(code) => {
                 tracing::warn!(rpc_code = code, "Agy prompt failed after handoff");
-                turn.text = TurnText::new(&turn.operation_key);
+                turn.text.clear();
                 TurnFinishStatus::Failed
             }
         };

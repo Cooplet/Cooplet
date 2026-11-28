@@ -334,7 +334,14 @@ impl ParticipantRuntimeState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnPurpose {
+    Delivery,
+    Workflow,
+}
+
 pub struct SubmitTurnRequest {
+    pub purpose: TurnPurpose,
     /// Node-wide turn correlation echoed in completion events. For a message this is its ID.
     pub operation_key: String,
     pub message_id: Option<MessageId>,
@@ -420,12 +427,6 @@ pub enum TurnFinishStatus {
     Cancelled,
     /// Native completion is proven, but its output exceeds the retained budget.
     ResultTooLarge,
-}
-
-/// Workflow turn keys are Node-wide journal operation IDs. Delivery and
-/// thread injection use their message or delivery IDs instead.
-pub(crate) fn is_workflow_turn(operation_key: &str) -> bool {
-    cooplet_protocol::OperationId::parse(operation_key).is_ok()
 }
 
 pub(crate) struct BoundedTurnText(Option<String>);

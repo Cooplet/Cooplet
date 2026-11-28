@@ -111,6 +111,7 @@ pub(super) enum Operation {
     },
     Initialized,
     Turn {
+        purpose: crate::clients::TurnPurpose,
         operation_key: String,
         rendered: String,
         tool: Option<(&'static str, u64)>,
@@ -439,11 +440,12 @@ fn send(
 
     match operation {
         Operation::Turn {
+            purpose,
             operation_key,
             schema,
             ..
         } => {
-            let workflow = crate::clients::is_workflow_turn(&operation_key);
+            let workflow = purpose == crate::clients::TurnPurpose::Workflow;
             let input = if named_output {
                 SubmittedInput::NamedOutput
             } else {
@@ -499,6 +501,7 @@ fn prepare(operation: &Operation, observed: &Observations, id: u64) -> Result<Pr
             tool,
             schema,
             admission,
+            ..
         } => {
             if admission.is_expired() {
                 return Err(Failure::Expired);

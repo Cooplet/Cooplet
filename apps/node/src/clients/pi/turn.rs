@@ -4,7 +4,7 @@ use tokio::sync::oneshot;
 
 use crate::clients::{
     AdapterEventKind, BoundedTurnText, ParticipantRuntimeState, SubmitOutcome, TurnFinishStatus,
-    is_workflow_turn,
+    TurnPurpose,
 };
 
 use super::rpc::{Reply, State};
@@ -113,6 +113,7 @@ pub(super) struct Turn {
     pub(super) awaiting_state_check: bool,
     pub(super) cancel: Option<oneshot::Sender<TurnFinishStatus>>,
     operation_key: String,
+    purpose: TurnPurpose,
     input: [u8; 32],
     run: NativeRun,
     verify_continuation_input: bool,
@@ -135,7 +136,12 @@ pub(super) struct TurnResult {
 }
 
 impl Turn {
-    pub(super) fn new(id: String, operation_key: String, message: &str) -> Self {
+    pub(super) fn new(
+        id: String,
+        operation_key: String,
+        purpose: TurnPurpose,
+        message: &str,
+    ) -> Self {
         Self {
             id,
             wrote: false,
@@ -143,6 +149,7 @@ impl Turn {
             awaiting_state_check: false,
             cancel: None,
             operation_key,
+            purpose,
             input: Sha256::digest(message.as_bytes()).into(),
             run: NativeRun::Waiting,
             verify_continuation_input: false,
@@ -180,7 +187,7 @@ impl Turn {
                 self.verify_continuation_input = false;
                 self.assistant = Some(final_assistant(
                     &frame["message"],
-                    is_workflow_turn(&self.operation_key),
+                    self.purpose == TurnPurpose::Workflow,
                 ));
             }
             "compaction_end" if frame["reason"] == "manual" => {

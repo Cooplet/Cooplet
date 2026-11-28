@@ -87,6 +87,7 @@ impl TurnWork {
 
         let outcome = slot
             .submit(SubmitTurnRequest {
+                purpose: crate::clients::TurnPurpose::Workflow,
                 operation_key: self.operation.id.to_string(),
                 // The direct input includes a Service author; it is not a question or
                 // message expecting an agent MCP reply.

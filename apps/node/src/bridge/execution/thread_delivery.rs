@@ -142,6 +142,7 @@ async fn receive(
         SubmitOutcome::Expired
     } else {
         slot.submit(SubmitTurnRequest {
+            purpose: crate::clients::TurnPurpose::Delivery,
             operation_key: request.delivery_id.to_string(),
             message_id: None,
             input,

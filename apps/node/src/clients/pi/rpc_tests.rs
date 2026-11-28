@@ -12,7 +12,7 @@ use super::*;
 use crate::clients::{
     ClientAdapter, InboundMessage, InboundThreadBatch, InboundThreadPost, ParticipantRuntimeState,
     PersistedSessionRef, ProcessOwnership, ResolvedAttachment, SessionHandle, SubmitTurnRequest,
-    TurnInput, VerifiedAuthor,
+    TurnInput, TurnPurpose, VerifiedAuthor,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -257,6 +257,7 @@ async fn adapter_sends_canonical_direct_and_thread_input_over_lf_framing() -> Te
         let submit = PiAdapter.submit_turn(
             &handle,
             SubmitTurnRequest {
+                purpose: TurnPurpose::Delivery,
                 operation_key: operation_key.clone(),
                 message_id: match &input {
                     TurnInput::Direct(message) => Some(message.message_id.clone()),
@@ -330,7 +331,12 @@ async fn adapter_sends_canonical_direct_and_thread_input_over_lf_framing() -> Te
 async fn retry_errors_and_cancel_use_the_current_turn_and_native_settlement() -> TestResult {
     let (session, mut events, mut peer) = fixture()?;
     let admission = AdmissionGuard::new(WAIT);
-    let submit = session.submit("retried".into(), "repeat", &admission);
+    let submit = session.submit(
+        "retried".into(),
+        TurnPurpose::Delivery,
+        "repeat",
+        &admission,
+    );
     let native = async {
         let (command, _) = peer.command().await?;
         let mut wrong = command.clone();
@@ -349,7 +355,9 @@ async fn retry_errors_and_cancel_use_the_current_turn_and_native_settlement() ->
     proof?;
     assert!(matches!(outcome, SubmitOutcome::Accepted { .. }));
     assert!(matches!(
-        session.submit("busy".into(), "discard", &admission).await,
+        session
+            .submit("busy".into(), TurnPurpose::Delivery, "discard", &admission)
+            .await,
         SubmitOutcome::Busy
     ));
     assert_eq!(events.len(), 1);
@@ -368,7 +376,12 @@ async fn retry_errors_and_cancel_use_the_current_turn_and_native_settlement() ->
     for (offset, finish) in [Some("error"), None].into_iter().enumerate() {
         let operation = format!("failed-{offset}");
         let (outcome, proof) = tokio::join!(
-            session.submit(operation.clone(), "repeat", &admission),
+            session.submit(
+                operation.clone(),
+                TurnPurpose::Delivery,
+                "repeat",
+                &admission
+            ),
             async {
                 let (command, _) = peer.command().await?;
                 peer.ack(&command, "started").await?;
@@ -392,7 +405,12 @@ async fn retry_errors_and_cancel_use_the_current_turn_and_native_settlement() ->
     }
 
     let (outcome, proof) = tokio::join!(
-        session.submit("cancel-this".into(), "repeat", &admission),
+        session.submit(
+            "cancel-this".into(),
+            TurnPurpose::Delivery,
+            "repeat",
+            &admission
+        ),
         async {
             let (command, _) = peer.command().await?;
             peer.ack(&command, "started").await?;
@@ -432,7 +450,12 @@ async fn assistant_continuation_finishes_on_the_last_native_run() -> TestResult 
     let (session, mut events, mut peer) = fixture()?;
     let admission = AdmissionGuard::new(WAIT);
     let (outcome, proof) = tokio::join!(
-        session.submit("continued".into(), "prompt", &admission),
+        session.submit(
+            "continued".into(),
+            TurnPurpose::Delivery,
+            "prompt",
+            &admission
+        ),
         async {
             let (command, _) = peer.command().await?;
             peer.ack(&command, "started").await?;
@@ -465,7 +488,12 @@ async fn native_follow_up_uses_only_the_final_response_in_the_same_run() -> Test
         let operation = format!("follow-up-{index}");
         let admission = AdmissionGuard::new(WAIT);
         let (outcome, proof) = tokio::join!(
-            session.submit(operation.clone(), "original input", &admission),
+            session.submit(
+                operation.clone(),
+                TurnPurpose::Delivery,
+                "original input",
+                &admission
+            ),
             async {
                 let (command, _) = peer.command().await?;
                 peer.ack(&command, "started").await?;
@@ -496,7 +524,12 @@ async fn more_than_five_thousand_turns_release_all_per_turn_state() -> TestResul
         let operation = n.to_string();
         let guard = AdmissionGuard::new(WAIT);
         let (outcome, proof) = tokio::join!(
-            session.submit(operation.clone(), "identical input", &guard),
+            session.submit(
+                operation.clone(),
+                TurnPurpose::Delivery,
+                "identical input",
+                &guard
+            ),
             async {
                 let (command, _) = peer.command().await?;
                 assert_eq!(command["id"], (n + 1).to_string());
@@ -546,7 +579,7 @@ async fn a_blocked_interrupt_never_reaches_pi_after_revocation_or_settlement() -
         let (session, mut events, mut peer) = fixture()?;
         let admission = AdmissionGuard::new(WAIT);
         let (outcome, proof) = tokio::join!(
-            session.submit("managed".into(), "work", &admission),
+            session.submit("managed".into(), TurnPurpose::Delivery, "work", &admission),
             async {
                 let (command, _) = peer.command().await?;
                 peer.ack(&command, "started").await?;
@@ -596,7 +629,12 @@ async fn blocked_first_write_expires_or_drops_without_sending_later() -> TestRes
     let guard = AdmissionGuard::new(Duration::from_millis(55));
     assert!(matches!(
         session
-            .submit("expired".into(), "never write", &guard)
+            .submit(
+                "expired".into(),
+                TurnPurpose::Delivery,
+                "never write",
+                &guard
+            )
             .await,
         SubmitOutcome::Expired
     ));
@@ -604,7 +642,12 @@ async fn blocked_first_write_expires_or_drops_without_sending_later() -> TestRes
     assert!(
         timeout(
             Duration::from_millis(30),
-            session.submit("dropped".into(), "never write", &guard)
+            session.submit(
+                "dropped".into(),
+                TurnPurpose::Delivery,
+                "never write",
+                &guard
+            )
         )
         .await
         .is_err()
@@ -637,7 +680,9 @@ async fn broken_pipe_before_write_is_unavailable_partial_and_lost_ack_close_tran
     let guard = AdmissionGuard::new(WAIT);
     // Keep the event receiver alive so stdin, rather than the event consumer, decides this case.
     assert!(matches!(
-        session.submit("prewrite".into(), "sample", &guard).await,
+        session
+            .submit("prewrite".into(), TurnPurpose::Delivery, "sample", &guard)
+            .await,
         SubmitOutcome::Unavailable(_)
     ));
 
@@ -649,7 +694,7 @@ async fn broken_pipe_before_write_is_unavailable_partial_and_lost_ack_close_tran
             "small".into()
         };
         let (outcome, proof) = tokio::join!(
-            session.submit("possibly-sent".into(), &text, &guard),
+            session.submit("possibly-sent".into(), TurnPurpose::Delivery, &text, &guard),
             async move {
                 if partial {
                     let mut first = [0; 64];
@@ -666,7 +711,9 @@ async fn broken_pipe_before_write_is_unavailable_partial_and_lost_ack_close_tran
         proof?;
         assert!(matches!(outcome, SubmitOutcome::Unknown(_)));
         assert!(matches!(
-            session.submit("no-replay".into(), "small", &guard).await,
+            session
+                .submit("no-replay".into(), TurnPurpose::Delivery, "small", &guard)
+                .await,
             SubmitOutcome::Unavailable(_)
         ));
         assert!(timeout(WAIT, events.recv()).await?.is_none());
@@ -680,7 +727,7 @@ async fn handled_or_queued_is_unknown_and_cannot_be_replayed() -> TestResult {
         let (session, mut events, mut peer) = fixture()?;
         let guard = AdmissionGuard::new(WAIT);
         let (outcome, proof) = tokio::join!(
-            session.submit("ambiguous".into(), "sample", &guard),
+            session.submit("ambiguous".into(), TurnPurpose::Delivery, "sample", &guard),
             async {
                 let (command, _) = peer.command().await?;
                 peer.ack(&command, disposition).await
@@ -689,7 +736,9 @@ async fn handled_or_queued_is_unknown_and_cannot_be_replayed() -> TestResult {
         proof?;
         assert!(matches!(outcome, SubmitOutcome::Unknown(_)));
         assert!(matches!(
-            session.submit("no-replay".into(), "small", &guard).await,
+            session
+                .submit("no-replay".into(), TurnPurpose::Delivery, "small", &guard)
+                .await,
             SubmitOutcome::Unavailable(_)
         ));
         assert!(timeout(WAIT, events.recv()).await?.is_none());
@@ -702,7 +751,12 @@ async fn unrelated_run_in_preflight_does_not_finish_the_node_turn() -> TestResul
     let (session, mut events, mut peer) = fixture()?;
     let admission = AdmissionGuard::new(WAIT);
     let (outcome, proof) = tokio::join!(
-        session.submit("managed".into(), "managed input", &admission),
+        session.submit(
+            "managed".into(),
+            TurnPurpose::Delivery,
+            "managed input",
+            &admission
+        ),
         async {
             let (command, _) = peer.command().await?;
             peer.start().await?;
@@ -755,7 +809,12 @@ async fn native_busy_releases_intake_when_external_work_settles_on_either_side_o
         let (session, mut events, mut peer) = fixture()?;
         let admission = AdmissionGuard::new(WAIT);
         let (outcome, proof) = tokio::join!(
-            session.submit("declined".into(), "not started", &admission),
+            session.submit(
+                "declined".into(),
+                TurnPurpose::Delivery,
+                "not started",
+                &admission
+            ),
             async {
                 let (command, _) = peer.command().await?;
                 if settle_before_ack {
@@ -780,7 +839,12 @@ async fn native_busy_releases_intake_when_external_work_settles_on_either_side_o
             ));
             assert!(matches!(
                 session
-                    .submit("still-busy".into(), "discard", &admission)
+                    .submit(
+                        "still-busy".into(),
+                        TurnPurpose::Delivery,
+                        "discard",
+                        &admission
+                    )
                     .await,
                 SubmitOutcome::Busy
             ));
@@ -798,7 +862,12 @@ async fn native_busy_releases_intake_when_external_work_settles_on_either_side_o
         assert!(events.try_recv().is_err());
 
         let (outcome, proof) = tokio::join!(
-            session.submit("after-external".into(), "managed input", &admission),
+            session.submit(
+                "after-external".into(),
+                TurnPurpose::Delivery,
+                "managed input",
+                &admission
+            ),
             async {
                 let (command, _) = peer.command().await?;
                 peer.ack(&command, "started").await?;
@@ -827,7 +896,12 @@ async fn unresolved_overlapping_native_runs_close_without_completion_or_idle() -
         let (session, mut events, mut peer) = fixture()?;
         let admission = AdmissionGuard::new(WAIT);
         let (outcome, proof) = tokio::join!(
-            session.submit("managed".into(), "managed input", &admission),
+            session.submit(
+                "managed".into(),
+                TurnPurpose::Delivery,
+                "managed input",
+                &admission
+            ),
             async {
                 let (command, _) = peer.command().await?;
                 if external_first {
@@ -877,7 +951,12 @@ async fn unresolved_overlapping_native_runs_close_without_completion_or_idle() -
         ));
         assert!(matches!(
             session
-                .submit("no-replay".into(), "later", &admission)
+                .submit(
+                    "no-replay".into(),
+                    TurnPurpose::Delivery,
+                    "later",
+                    &admission
+                )
                 .await,
             SubmitOutcome::Unavailable(_)
         ));
@@ -912,7 +991,12 @@ async fn manual_compaction_releases_intake_on_either_side_of_busy_ack() -> TestR
         let end =
             json!({"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false});
         let (outcome, proof) = tokio::join!(
-            session.submit("during-compaction".into(), "native maintenance", &admission),
+            session.submit(
+                "during-compaction".into(),
+                TurnPurpose::Delivery,
+                "native maintenance",
+                &admission
+            ),
             async {
                 let (command, _) = peer.command().await?;
                 peer.frame(json!({"type":"compaction_start","reason":"manual"}))
@@ -936,7 +1020,12 @@ async fn manual_compaction_releases_intake_on_either_side_of_busy_ack() -> TestR
             ));
             assert!(matches!(
                 session
-                    .submit("while-held".into(), "must not write", &admission)
+                    .submit(
+                        "while-held".into(),
+                        TurnPurpose::Delivery,
+                        "must not write",
+                        &admission
+                    )
                     .await,
                 SubmitOutcome::Busy
             ));

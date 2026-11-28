@@ -243,7 +243,7 @@ async fn reserve_direct_slot(
                 "The turn expired before admission",
             ));
         }
-        match live.try_submit(operation.id.as_str()) {
+        match live.try_workflow_submit(operation.id.as_str()) {
             Ok(slot) => return Ok(slot),
             Err(SlotDenial::Unavailable)
                 if !matches!(

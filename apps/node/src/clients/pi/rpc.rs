@@ -148,6 +148,7 @@ impl Session {
     pub(super) async fn submit(
         &self,
         operation_key: String,
+        purpose: crate::clients::TurnPurpose,
         message: &str,
         admission: &AdmissionGuard,
     ) -> SubmitOutcome {
@@ -162,7 +163,7 @@ impl Session {
             let Ok(id) = state.new_id() else {
                 return SubmitOutcome::Unavailable("Pi exhausted its RPC request IDs".into());
             };
-            state.turn = Some(Turn::new(id.clone(), operation_key, message));
+            state.turn = Some(Turn::new(id.clone(), operation_key, purpose, message));
             Reservation { session: self, id }
         };
 

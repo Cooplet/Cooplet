@@ -597,6 +597,7 @@ impl DeliveryService {
                 Ok(true) => {
                     let outcome = slot
                         .submit(SubmitTurnRequest {
+                            purpose: crate::clients::TurnPurpose::Delivery,
                             operation_key: message_id.to_string(),
                             message_id: Some(message_id.clone()),
                             input,

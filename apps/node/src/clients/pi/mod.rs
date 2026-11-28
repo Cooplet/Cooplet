@@ -128,7 +128,12 @@ impl ClientAdapter for PiAdapter {
                 return SubmitOutcome::Unavailable("Could not render the verified Pi input".into());
             };
             session
-                .submit(request.operation_key, &message, &request.admission)
+                .submit(
+                    request.operation_key,
+                    request.purpose,
+                    &message,
+                    &request.admission,
+                )
                 .await
         })
     }

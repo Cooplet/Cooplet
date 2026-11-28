@@ -435,7 +435,7 @@ impl DeliveryService {
                 .await?;
             return Ok(true);
         }
-        let Ok(slot) = live.try_submit(operation.as_str()) else {
+        let Ok(slot) = live.try_workflow_submit(operation.as_str()) else {
             return Ok(false);
         };
         let participant = participant.clone();

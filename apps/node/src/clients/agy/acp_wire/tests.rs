@@ -189,6 +189,7 @@ async fn expired_prompt_answers_a_server_request_received_during_the_write()
     });
     let guard = AdmissionGuard::new(Duration::from_secs(10));
     let submit = session.submit(SubmitTurnRequest {
+        purpose: crate::clients::TurnPurpose::Delivery,
         operation_key: "prompt".into(),
         message_id: Some(id),
         input,

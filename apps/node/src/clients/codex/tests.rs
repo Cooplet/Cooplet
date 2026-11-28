@@ -181,6 +181,7 @@ fn input(kind: Option<AuthorKind>) -> Test<TurnInput> {
 
 fn submission(input: TurnInput, schema: Option<Value>) -> SubmitTurnRequest {
     SubmitTurnRequest {
+        purpose: crate::clients::TurnPurpose::Delivery,
         operation_key: "message-correlation".into(),
         message_id: None,
         input,
