@@ -384,10 +384,21 @@ dependencies = [
 name = "cooplet-telegram"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "clap",
  "cooplet-client",
  "cooplet-platform",
  "cooplet-protocol",
+ "futures-util",
+ "reqwest",
+ "rusqlite",
  "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "url",
 ]
 
 [[package]]
