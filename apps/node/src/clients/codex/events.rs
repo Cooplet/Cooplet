@@ -4,17 +4,17 @@ use std::{
 };
 
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use super::approvals::{Approvals, NativeRequestId};
 use crate::clients::{
-    AdapterEvent, AdapterEventKind, ApprovalWait, ApprovalWaitKind,
-    ParticipantRuntimeState as State, TurnFinishStatus,
+    AdapterEvent, AdapterEventKind, AdapterEventSender, ApprovalWait, ApprovalWaitKind,
+    BoundedTurnText, ParticipantRuntimeState as State, TurnFinishStatus,
 };
 
 const MAX_TURNS: usize = 16;
 const RECENT_TURNS: usize = 128;
-const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_DELIVERY_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_DEFERRED: usize = 64;
 
 pub(super) type ProtocolResult<T> = Result<T, &'static str>;
@@ -51,7 +51,7 @@ pub(super) struct Observations {
     submitted: Option<Submitted>,
     generation: u64,
     hint: String,
-    events: mpsc::Sender<AdapterEvent>,
+    events: AdapterEventSender,
     snapshots: watch::Sender<Snapshot>,
     sequence: u64,
     deferred: Vec<Deferred>,
@@ -61,19 +61,22 @@ pub(super) struct Observations {
 struct Turn {
     answer: Answer,
     schema: bool,
+    workflow_key: Option<String>,
     submitted_input: Option<SubmittedInput>,
     foreign_input: bool,
 }
 
 #[derive(Default)]
 struct Answer {
-    final_text: Option<String>,
-    unclassified: Option<String>,
+    final_text: Option<BoundedTurnText>,
+    unclassified: Option<BoundedTurnText>,
+    exceeds_delivery_limit: bool,
 }
 
 struct Submitted {
     input: SubmittedInput,
     schema: bool,
+    workflow_key: Option<String>,
 }
 
 pub(super) enum SubmittedInput {
@@ -110,7 +113,7 @@ impl Observations {
     pub(super) fn new(
         generation: u64,
         hint: String,
-        events: mpsc::Sender<AdapterEvent>,
+        events: AdapterEventSender,
         snapshots: watch::Sender<Snapshot>,
     ) -> Self {
         Self {
@@ -249,8 +252,17 @@ impl Observations {
         self.submitted.is_some()
     }
 
-    pub(super) fn begin_submit(&mut self, input: SubmittedInput, schema: bool) {
-        self.submitted = Some(Submitted { input, schema });
+    pub(super) fn begin_submit(
+        &mut self,
+        input: SubmittedInput,
+        schema: bool,
+        workflow_key: Option<String>,
+    ) {
+        self.submitted = Some(Submitted {
+            input,
+            schema,
+            workflow_key,
+        });
     }
 
     pub(super) fn acknowledge(&mut self, turn_id: Option<&str>) -> ProtocolResult<()> {
@@ -264,6 +276,7 @@ impl Observations {
             if !self.is_completed(id) {
                 let turn = self.turn(id)?;
                 turn.schema = submitted.schema;
+                turn.workflow_key.clone_from(&submitted.workflow_key);
                 turn.submitted_input = Some(submitted.input);
                 foreign_input = turn.foreign_input;
                 if self.snapshot.active_turn.is_none() {
@@ -275,6 +288,10 @@ impl Observations {
                     && completion.turn_id == id
                 {
                     completion.turn.schema = submitted.schema;
+                    completion
+                        .turn
+                        .workflow_key
+                        .clone_from(&submitted.workflow_key);
                     foreign_input |= completion.turn.foreign_input;
                 }
             }
@@ -282,14 +299,24 @@ impl Observations {
                 self.report_concurrent_input();
             }
         }
-        let deferred = std::mem::take(&mut self.deferred);
-        for entry in deferred {
-            match entry {
-                Deferred::Event(event) => self.emit(event)?,
-                Deferred::Completion(completion) => self.emit_completion(completion)?,
-            }
+        // An early event could belong to the submitting workflow or to native
+        // activity on the same conversation. Apply the larger budget only to
+        // the turn identified by the acknowledgement.
+        for turn in self.turns.values() {
+            turn.answer.check_limit(turn.workflow_key.is_some())?;
         }
-        Ok(())
+        let deferred = std::mem::take(&mut self.deferred);
+        let mut published = Ok(());
+        for entry in deferred {
+            // Even if an earlier state projection filled its queue, hand the
+            // now-correlated terminal evidence to the owning workflow turn.
+            let result = match entry {
+                Deferred::Event(event) => self.emit(event),
+                Deferred::Completion(completion) => self.emit_completion(completion),
+            };
+            published = published.and(result);
+        }
+        published
     }
 
     pub(super) fn publish_state(&mut self) -> ProtocolResult<()> {
@@ -381,7 +408,11 @@ impl Observations {
             }
         }
         if item["type"] == "agentMessage" {
-            self.turn(turn_id)?.answer.record(item)?;
+            let pending_workflow = self
+                .submitted
+                .as_ref()
+                .is_some_and(|turn| turn.workflow_key.is_some());
+            self.turn(turn_id)?.record_answer(item, pending_workflow)?;
         }
         Ok(())
     }
@@ -399,9 +430,13 @@ impl Observations {
             return Ok(());
         }
         let mut track = self.turns.remove(id).unwrap_or_default();
+        let pending_workflow = self
+            .submitted
+            .as_ref()
+            .is_some_and(|turn| turn.workflow_key.is_some());
         if let Some(items) = turn["items"].as_array() {
             for item in items {
-                track.answer.record(item)?;
+                track.record_answer(item, pending_workflow)?;
             }
         }
         let status = match turn["status"].as_str() {
@@ -455,13 +490,17 @@ impl Observations {
     }
 
     fn emit_completion(&mut self, completion: Completion) -> ProtocolResult<()> {
-        let text = completion
+        completion
+            .turn
+            .answer
+            .check_limit(completion.turn.workflow_key.is_some())?;
+        let (mut status, text) = completion
             .turn
             .answer
             .final_text
             .or(completion.turn.answer.unclassified)
-            .unwrap_or_default();
-        let mut status = completion.status;
+            .unwrap_or_default()
+            .finish(completion.status);
         let structured = if status == TurnFinishStatus::Completed && completion.turn.schema {
             match serde_json::from_str(&text) {
                 Ok(value) => Some(value),
@@ -479,7 +518,7 @@ impl Observations {
         };
         self.emit(AdapterEventKind::TurnCompleted {
             native_turn_id: Some(completion.turn_id),
-            operation_key: None,
+            operation_key: completion.turn.workflow_key,
             status,
             text,
             structured,
@@ -497,8 +536,25 @@ impl Observations {
     }
 }
 
+impl Turn {
+    fn record_answer(&mut self, item: &Value, pending_workflow: bool) -> ProtocolResult<()> {
+        self.answer.record(
+            item,
+            self.workflow_key.is_some() || (pending_workflow && self.submitted_input.is_none()),
+        )
+    }
+}
+
 impl Answer {
-    fn record(&mut self, item: &Value) -> ProtocolResult<()> {
+    fn check_limit(&self, workflow: bool) -> ProtocolResult<()> {
+        if self.exceeds_delivery_limit && !workflow {
+            Err("native_answer_limit")
+        } else {
+            Ok(())
+        }
+    }
+
+    fn record(&mut self, item: &Value, workflow: bool) -> ProtocolResult<()> {
         if item["type"] != "agentMessage" {
             return Ok(());
         }
@@ -510,10 +566,15 @@ impl Answer {
         let text = item["text"]
             .as_str()
             .ok_or("invalid_native_agent_message")?;
-        if text.len() > MAX_TEXT_BYTES {
-            return Err("native_answer_limit");
+        if text.len() > MAX_DELIVERY_TEXT_BYTES {
+            if !workflow {
+                return Err("native_answer_limit");
+            }
+            self.exceeds_delivery_limit = true;
         }
-        *slot = Some(text.to_owned());
+        let mut retained = BoundedTurnText::default();
+        retained.push(text);
+        *slot = Some(retained);
         Ok(())
     }
 }
@@ -574,9 +635,42 @@ fn rollout_path(thread: &Value) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use crate::clients::adapter_event_channel;
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn large_early_output_requires_the_matching_workflow_acknowledgement() -> ProtocolResult<()> {
+        let oversized_delivery = json!({
+            "type":"agentMessage",
+            "text": "x".repeat(MAX_DELIVERY_TEXT_BYTES + 1),
+        });
+        for (workflow, acknowledged) in [(false, "early"), (true, "other"), (true, "early")] {
+            let (events, _receiver) = adapter_event_channel(16);
+            let (snapshots, _snapshot) = watch::channel(Snapshot::default());
+            let mut observed = Observations::new(1, "attach".into(), events, snapshots);
+            observed.bind(&json!({"thread":{"id":"t","status":{"type":"idle"}}}))?;
+            observed.begin_submit(
+                SubmittedInput::NamedOutput,
+                false,
+                workflow.then(|| "workflow-op".into()),
+            );
+            let recorded = observed.item("early", &oversized_delivery);
+            if workflow {
+                recorded?;
+                let ack = observed.acknowledge(Some(acknowledged));
+                if acknowledged == "early" {
+                    ack?;
+                } else {
+                    assert_eq!(ack, Err("native_answer_limit"));
+                }
+            } else {
+                assert_eq!(recorded, Err("native_answer_limit"));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn named_output_marks_text_without_a_client_id_before_and_after_ack() -> ProtocolResult<()> {
@@ -585,11 +679,11 @@ mod tests {
                 json!({"type":"userMessage"}),
                 json!({"type":"userMessage","clientId":null}),
             ] {
-                let (events, _receiver) = mpsc::channel(16);
+                let (events, _receiver) = adapter_event_channel(16);
                 let (snapshots, _snapshot) = watch::channel(Snapshot::default());
                 let mut observed = Observations::new(1, "attach".into(), events, snapshots);
                 observed.bind(&json!({"thread":{"id":"t","status":{"type":"idle"}}}))?;
-                observed.begin_submit(SubmittedInput::NamedOutput, false);
+                observed.begin_submit(SubmittedInput::NamedOutput, false, None);
                 if before_ack {
                     observed.item("turn", &item)?;
                 }

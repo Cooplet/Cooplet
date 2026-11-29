@@ -10,7 +10,7 @@ use bytes::Bytes;
 use cooplet_client::NDJSON_MEDIA_TYPE;
 use cooplet_protocol::{
     ErrorCode, EventEnvelope, EventKind, EventStreamFrame, EventsPage, NodeId, ProblemDetails,
-    TokenId,
+    RunId, TokenId,
 };
 use cooplet_storage::{EventNotice, ReadPool};
 use futures_util::stream::unfold;
@@ -23,7 +23,7 @@ use tokio::{
 };
 use utoipa::IntoParams;
 
-use super::{Caller, NodeState, Query};
+use super::{Caller, NodeState, Path, Query};
 use crate::{
     auth::{Auth, Principal},
     error::{NodeError, Result},
@@ -62,6 +62,15 @@ pub(crate) struct EventStreamQuery {
     kinds: Option<String>,
 }
 
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct WorkflowStreamQuery {
+    /// Exclusive EventBus cursor.
+    #[serde(default)]
+    after: u64,
+}
+
 #[utoipa::path(
     get, path = "/v1/events", params(EventListQuery), security(("bearer" = [])),
     responses(
@@ -91,6 +100,7 @@ pub(crate) async fn list(
         &state.info.node_id,
         Cursor::Open(query.after),
         kinds.as_deref(),
+        None,
         limit,
     )
     .await?
@@ -117,12 +127,51 @@ pub(crate) async fn stream(
 ) -> Result<Response> {
     require_reader(&principal)?;
     let kinds = parse_kinds(query.kinds.as_deref())?;
+    start_stream(state, principal.token_id, query.after, kinds, None).await
+}
+
+#[utoipa::path(
+    get, path = "/v1/workflows/runs/{run_id}/events/stream", tag = "Workflows",
+    params(("run_id" = RunId, Path), WorkflowStreamQuery), security(("bearer" = [])),
+    responses(
+        (status = 200, description = "Operation notifications for the active workflow attempt", body = EventStreamFrame, content_type = "application/x-ndjson"),
+        (status = 410, description = "Cursor lies outside the retained window", body = ProblemDetails, content_type = "application/problem+json")
+    )
+)]
+pub(crate) async fn workflow_stream(
+    State(state): State<NodeState>,
+    Caller(principal): Caller,
+    Path(run_id): Path<RunId>,
+    Query(query): Query<WorkflowStreamQuery>,
+) -> Result<Response> {
+    let access = principal.workflow_access(&run_id)?;
+    let closing = state.workflows.attempt_closing(&access).await?;
+    let scope = WorkflowStream { run_id, closing };
+    start_stream(
+        state,
+        principal.token_id,
+        query.after,
+        Some(vec![EventKind::WorkflowOperationFinished]),
+        Some(scope),
+    )
+    .await
+}
+
+async fn start_stream(
+    state: NodeState,
+    token: TokenId,
+    after: u64,
+    kinds: Option<Vec<EventKind>>,
+    workflow: Option<WorkflowStream>,
+) -> Result<Response> {
     let events = state.db.subscribe();
+    let uncertain_commit = state.db.subscribe_uncertain_commits();
     let first = read_page(
         &state.reads,
         &state.info.node_id,
-        Cursor::Open(query.after),
+        Cursor::Open(after),
         kinds.as_deref(),
+        workflow.as_ref().map(|scope| &scope.run_id),
         CATCH_UP_BATCH,
     )
     .await?;
@@ -136,8 +185,10 @@ pub(crate) async fn stream(
         reads: state.reads,
         node: state.info.node_id,
         kinds,
-        token: principal.token_id,
+        token,
+        workflow,
         events,
+        uncertain_commit,
         shutdown: state.shutdown.subscribe(),
         cursor: page.next_seq,
         pending: page.items.into(),
@@ -265,13 +316,23 @@ async fn read_page(
     node: &NodeId,
     cursor: Cursor,
     kinds: Option<&[EventKind]>,
+    workflow_run: Option<&RunId>,
     limit: u16,
 ) -> Result<Snapshot> {
     let node = node.clone();
     let kinds = kinds.map(ToOwned::to_owned);
+    let workflow_run = workflow_run.cloned();
     reads
         .read(move |conn| {
-            snapshot(conn, &node, cursor, kinds.as_deref(), limit).map_err(Into::into)
+            snapshot(
+                conn,
+                &node,
+                cursor,
+                kinds.as_deref(),
+                workflow_run.as_ref(),
+                limit,
+            )
+            .map_err(Into::into)
         })
         .await
         .map_err(Into::into)
@@ -314,6 +375,7 @@ fn snapshot(
     node: &NodeId,
     cursor: Cursor,
     kinds: Option<&[EventKind]>,
+    workflow_run: Option<&RunId>,
     limit: u16,
 ) -> rusqlite::Result<Snapshot> {
     let tx = conn.unchecked_transaction()?;
@@ -333,18 +395,27 @@ fn snapshot(
 
     let fetch_limit = u32::from(limit) + 1;
     let mut query;
-    let mut rows = match kinds {
-        None | Some([]) => {
+    let mut rows = match (workflow_run, kinds) {
+        (Some(run), _) => {
+            query = tx.prepare_cached(
+                "SELECT seq,event_id,kind,aggregate_type,aggregate_id,actor_id,payload_json,created_at_ms
+                 FROM events INDEXED BY idx_events_aggregate_seq WHERE aggregate_type = 'workflow_run' AND aggregate_id = ?3
+                   AND kind = 'workflow.operation_finished'
+                   AND seq > ?1 AND seq <= ?2 ORDER BY seq LIMIT ?4",
+            )?;
+            query.query(params![after, window.head, run.as_str(), fetch_limit])?
+        }
+        (None, None | Some([])) => {
             let sql = events_query_sql(0);
             query = tx.prepare_cached(&sql)?;
             query.query(params![after, window.head, fetch_limit])?
         }
-        Some([single]) => {
+        (None, Some([single])) => {
             let sql = events_query_sql(1);
             query = tx.prepare_cached(&sql)?;
             query.query(params![after, window.head, single.as_str(), fetch_limit])?
         }
-        Some(many) => {
+        (None, Some(many)) => {
             let sql = events_query_sql(many.len());
             query = tx.prepare_cached(&sql)?;
             let mut bindings: Vec<&dyn ToSql> = Vec::with_capacity(many.len() + 3);
@@ -411,13 +482,28 @@ struct StreamState {
     node: NodeId,
     kinds: Option<Vec<EventKind>>,
     token: TokenId,
+    workflow: Option<WorkflowStream>,
     events: broadcast::Receiver<EventNotice>,
+    uncertain_commit: watch::Receiver<()>,
     shutdown: watch::Receiver<bool>,
     cursor: u64,
     pending: VecDeque<EventEnvelope>,
     catch_up: bool,
     authenticate_at: Instant,
     ping_at: Instant,
+}
+
+struct WorkflowStream {
+    run_id: RunId,
+    closing: watch::Receiver<bool>,
+}
+
+async fn attempt_closed(workflow: Option<&mut WorkflowStream>) {
+    if let Some(workflow) = workflow {
+        let _ = workflow.closing.wait_for(|closing| *closing).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 impl StreamState {
@@ -427,7 +513,11 @@ impl StreamState {
         }
         if !self.catch_up
             && notice.seq == self.cursor + 1
-            && !matches_kinds(self.kinds.as_deref(), notice.kind)
+            && (!matches_kinds(self.kinds.as_deref(), notice.kind)
+                || self
+                    .workflow
+                    .as_ref()
+                    .is_some_and(|scope| scope.run_id.as_str() != notice.aggregate_id.as_ref()))
         {
             self.cursor = notice.seq;
             return;
@@ -437,7 +527,12 @@ impl StreamState {
 
     async fn next_frame(&mut self) -> Result<Option<EventStreamFrame>> {
         loop {
-            if *self.shutdown.borrow() {
+            if *self.shutdown.borrow()
+                || self
+                    .workflow
+                    .as_ref()
+                    .is_some_and(|scope| *scope.closing.borrow())
+            {
                 return Ok(None);
             }
             let now = Instant::now();
@@ -455,6 +550,7 @@ impl StreamState {
                     &self.node,
                     Cursor::Follow(self.cursor),
                     self.kinds.as_deref(),
+                    self.workflow.as_ref().map(|scope| &scope.run_id),
                     CATCH_UP_BATCH,
                 )
                 .await?
@@ -478,7 +574,12 @@ impl StreamState {
             tokio::select! {
                 biased;
                 _ = self.shutdown.changed() => return Ok(None),
+                () = attempt_closed(self.workflow.as_mut()) => return Ok(None),
                 () = sleep_until(self.ping_at.min(self.authenticate_at)) => {},
+                changed = self.uncertain_commit.changed() => {
+                    if changed.is_err() { return Ok(None); }
+                    self.catch_up = true;
+                }
                 notification = self.events.recv() => match notification {
                     Ok(notice) => {
                         self.handle_notice(notice);

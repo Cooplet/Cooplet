@@ -859,6 +859,15 @@ impl Socket {
                 );
                 self.start_write(WriteOp::Send(message), Some(authorized));
             }
+            Outbound::WorkflowAnswer(hint) => {
+                let authorized = self
+                    .authority
+                    .clone()
+                    .try_read_owned()
+                    .map_err(|_| Exit::Close(CloseReason::Retry))?;
+                let message = encode(self.epoch, &hint)?;
+                self.start_write(WriteOp::Send(message), Some(authorized));
+            }
         }
         Ok(())
     }

@@ -5,11 +5,12 @@ use std::time::Duration;
 use crate::{
     AnswerPayload, AttachmentRef, BridgePayload, DeliveryMode, DeliveryState, FrameKind,
     MemberView, MessageId, NodeId, OperationId, ParticipantId, ProblemDetails, QuestionPayload,
-    ThreadCreateRequest, ThreadId, ThreadListQuery, ThreadListResponse, ThreadMemberJoinRequest,
-    ThreadMemberLeaveRequest, ThreadMemberResumeRequest, ThreadMembersQuery, ThreadMembersResponse,
-    ThreadPinDeleteQuery, ThreadPinDeleteResponse, ThreadPinSetRequest, ThreadPinView,
-    ThreadPostReceipt, ThreadPostRequest, ThreadReadQuery, ThreadReadResponse, ThreadSummary,
-    ThreadWaitRequest, ThreadWaitResponse, ValidationError,
+    RunId, ThreadCreateRequest, ThreadId, ThreadListQuery, ThreadListResponse,
+    ThreadMemberJoinRequest, ThreadMemberLeaveRequest, ThreadMemberResumeRequest,
+    ThreadMembersQuery, ThreadMembersResponse, ThreadPinDeleteQuery, ThreadPinDeleteResponse,
+    ThreadPinSetRequest, ThreadPinView, ThreadPostReceipt, ThreadPostRequest, ThreadReadQuery,
+    ThreadReadResponse, ThreadSummary, ThreadWaitRequest, ThreadWaitResponse, ValidationError,
+    WorkflowLaunchOrigin, WorkflowThreadOwner,
 };
 
 crate::wire::wire_object! {
@@ -23,19 +24,89 @@ crate::wire::wire_object! {
 
 impl BridgePayload for NodeRequestPayload {
     const KIND: FrameKind = FrameKind::NodeRequest;
+
+    fn validate(&self) -> Result<(), ValidationError> {
+        if let NodeRequestCaller::WorkflowRun {
+            run_id,
+            attempt_generation,
+            origin,
+        } = &self.caller
+        {
+            validate_workflow_caller(run_id, *attempt_generation, origin.as_deref())?;
+        }
+        Ok(())
+    }
 }
 
 crate::wire::wire_object! {
     #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
     pub enum NodeRequestCaller {
         Participant { participant_id: ParticipantId },
+        WorkflowRun {
+            run_id: RunId,
+            attempt_generation: u64,
+            origin: Option<Box<WorkflowLaunchOrigin>>,
+        },
     }
+}
+
+pub const WORKFLOW_BLOB_CALLER_HEADER: &str = "x-cooplet-workflow";
+
+crate::wire::wire_object! {
+    #[serde(deny_unknown_fields)]
+    pub struct WorkflowBlobCaller {
+        pub run_id: RunId,
+        pub attempt_generation: u64,
+        pub generation: u64,
+        pub session_epoch: u64,
+        pub origin: Option<Box<WorkflowLaunchOrigin>>,
+    }
+}
+
+impl WorkflowBlobCaller {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        validate_workflow_caller(
+            &self.run_id,
+            self.attempt_generation,
+            self.origin.as_deref(),
+        )
+    }
+}
+
+fn validate_workflow_caller(
+    run_id: &RunId,
+    attempt_generation: u64,
+    origin: Option<&WorkflowLaunchOrigin>,
+) -> Result<(), ValidationError> {
+    if attempt_generation == 0 || origin.is_some_and(|origin| &origin.run_id != run_id) {
+        return Err(ValidationError("workflow caller binding"));
+    }
+    if let Some(origin) = origin {
+        origin.validate()?;
+    }
+    Ok(())
+}
+
+crate::wire::wire_object! {
+    #[serde(deny_unknown_fields)]
+    pub struct WorkflowAnswerHintPayload {
+        pub question_id: MessageId,
+    }
+}
+
+impl BridgePayload for WorkflowAnswerHintPayload {
+    const KIND: FrameKind = FrameKind::WorkflowAnswerHint;
 }
 
 crate::wire::wire_object! {
     #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
     pub enum NodeRpcOperation {
         ThreadCreate { operation_key: String, body: ThreadCreateRequest },
+        WorkflowThreadCreate {
+            operation_key: String,
+            body: ThreadCreateRequest,
+            owner: Option<WorkflowThreadOwner>,
+        },
         ThreadList { query: ThreadListQuery },
         ThreadGet { thread_id: ThreadId },
         ThreadClose { thread_id: ThreadId, operation_key: String },
@@ -59,6 +130,14 @@ crate::wire::wire_object! {
         ThreadMemberLeave { thread_id: ThreadId, operation_key: String, body: ThreadMemberLeaveRequest },
         ThreadMemberResume { thread_id: ThreadId, operation_key: String, body: ThreadMemberResumeRequest },
         SendDirectMessage { operation_key: String, body: DirectMessageRequest },
+        WorkflowReceipt { operation_key: String, kind: String, request_sha256: String },
+        WorkflowAsk { operation_key: String, question: QuestionPayload },
+        WorkflowAttest {},
+        WorkflowAskStatus {
+            operation_key: String,
+            request_sha256: String,
+            message_id: Option<MessageId>,
+        },
     }
 }
 
@@ -70,7 +149,10 @@ impl NodeRpcOperation {
             Self::ThreadList { .. }
                 | Self::ThreadGet { .. }
                 | Self::ThreadRead { .. }
-                | Self::ThreadMembersList { .. },
+                | Self::ThreadMembersList { .. }
+                | Self::WorkflowAskStatus { .. }
+                | Self::WorkflowAttest { .. }
+                | Self::WorkflowReceipt { .. },
         )
     }
 
@@ -116,6 +198,8 @@ crate::wire::wire_object! {
 crate::wire::wire_object! {
     #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
     pub enum NodeRpcResult {
+        WorkflowAttest {},
+        WorkflowReceipt { body: Option<WorkflowRpcReceipt> },
         ThreadCreate { body: ThreadSummary },
         ThreadList { body: ThreadListResponse },
         ThreadGet { body: ThreadSummary },
@@ -130,6 +214,28 @@ crate::wire::wire_object! {
         ThreadMemberLeave { body: MemberView },
         ThreadMemberResume { body: MemberView },
         SendDirectMessage { body: DirectMessageReceipt },
+        WorkflowAsk { body: DirectMessageReceipt },
+        WorkflowAskStatus { decision: WorkflowQuestionDecision },
+    }
+}
+
+crate::wire::wire_object! {
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum WorkflowRpcReceipt {
+        ThreadCreate { body: ThreadSummary },
+        ThreadPost { body: ThreadPostReceipt },
+        ThreadPinSet { body: ThreadPinView },
+        BlobUpload { body: AttachmentRef },
+    }
+}
+
+crate::wire::wire_object! {
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum WorkflowQuestionDecision {
+        Pending { message_id: MessageId, wait_ms: u64 },
+        Answered { answer: AnswerPayload },
+        Expired {},
+        Missing {},
     }
 }
 

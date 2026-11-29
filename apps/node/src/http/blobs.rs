@@ -18,8 +18,8 @@ use cooplet_client::{
     X_COOPLET_SHA256,
 };
 use cooplet_protocol::{
-    AggregateType, AttachmentRef, BlobId, ErrorCode, EventKind, ProblemDetails, canonical_sha256,
-    validate_attachment_name, validate_media_type, validate_sha256,
+    AggregateType, AttachmentRef, BlobId, ErrorCode, EventKind, PrincipalKind, ProblemDetails,
+    blob_upload_request_sha256, validate_attachment_name, validate_media_type, validate_sha256,
 };
 use cooplet_storage::{
     BlobInput, BlobRecord, ReadPool, StorageError, StoredBlob, WriteError, WriteFailure,
@@ -35,7 +35,6 @@ use http::{
 };
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -55,7 +54,7 @@ use super::{
     Caller, NodeState, Path, bridge::bridge_participant, extract::one_header, idempotency_key,
 };
 use crate::{
-    auth::Principal,
+    auth::{Principal, WorkflowAccess},
     error::{NodeError, Result},
     now_ms,
     operations::{Operation, ReceiptLookup},
@@ -124,16 +123,27 @@ pub(crate) async fn put(
     headers: HeaderMap,
     body: Body,
 ) -> Result<(StatusCode, Json<AttachmentRef>)> {
-    if !principal.can_collaborate() {
+    let workflow = if principal.kind() == PrincipalKind::WorkflowRun {
+        Some(principal.workflow_identity()?)
+    } else {
+        None
+    };
+    if workflow.is_none() && !principal.can_collaborate() {
         return Err(NodeError::new(
             ErrorCode::Forbidden,
             "Uploading a blob requires collaborate permission",
         ));
     }
     let upload = Upload::parse(&headers, state.max_blob_bytes)?;
+    if workflow.is_some() && upload.key.is_none() {
+        return Err(NodeError::new(
+            ErrorCode::InvalidRequest,
+            "A workflow upload requires an Idempotency-Key",
+        ));
+    }
     let tasks = state.tasks.clone();
     tasks
-        .run(async move { put_inner(state, principal, upload, body).await })
+        .run(async move { put_inner(state, principal, workflow, upload, body).await })
         .await
 }
 
@@ -221,6 +231,7 @@ fn relay_upload_error(error: ClientError) -> NodeError {
 async fn put_inner(
     state: NodeState,
     principal: Principal,
+    workflow: Option<WorkflowAccess>,
     upload: Upload,
     body: Body,
 ) -> Result<(StatusCode, Json<AttachmentRef>)> {
@@ -251,6 +262,7 @@ async fn put_inner(
             .await?;
             upload.fingerprint(size_bytes, &sha256)?
         };
+        verify_workflow_read(&state.reads, workflow.as_ref()).await?;
         return receipt.replay(&hash);
     }
 
@@ -264,11 +276,19 @@ async fn put_inner(
     let actor_id = principal.actor_id().to_owned();
     let mime_type = upload.mime_type;
     let registration_operation = operation.clone();
+    let registration_workflow = workflow.clone();
     let reader = BodyReader::new(upload_chunks(body, state.shutdown.subscribe()));
     match state
         .blobs
         .store(input, reader, move |tx, blob| {
-            register_blob(tx, blob, actor_id, mime_type, registration_operation)
+            register_blob(
+                tx,
+                blob,
+                actor_id,
+                mime_type,
+                registration_operation,
+                registration_workflow,
+            )
         })
         .await
     {
@@ -286,7 +306,10 @@ async fn put_inner(
             ) && let (Some(operation), Some(hash)) = (&operation, claims)
             {
                 match find_receipt(&state.reads, operation).await {
-                    Ok(Some(receipt)) => return receipt.replay(&hash),
+                    Ok(Some(receipt)) => {
+                        verify_workflow_read(&state.reads, workflow.as_ref()).await?;
+                        return receipt.replay(&hash);
+                    }
                     Ok(None) => {}
                     Err(read_error) if read_error.code() == ErrorCode::OperationConflict => {
                         return Err(read_error);
@@ -306,6 +329,15 @@ async fn put_inner(
             })
         }
     }
+}
+
+async fn verify_workflow_read(reads: &ReadPool, workflow: Option<&WorkflowAccess>) -> Result<()> {
+    if let Some(access) = workflow.cloned() {
+        reads
+            .read(move |conn| Ok(access.require_active(conn, now_ms()?)))
+            .await??;
+    }
+    Ok(())
 }
 
 #[utoipa::path(
@@ -335,17 +367,7 @@ pub(crate) async fn get(
     Path(id): Path<BlobId>,
 ) -> Result<Response> {
     let metadata = load_download(&state.reads, &principal, id.clone()).await?;
-    let opened = match state.blobs.open_blob(&id).await {
-        Ok(opened) => opened,
-        Err(error @ (StorageError::BlobMissing(_) | StorageError::BlobUnverified(_))) => {
-            tracing::warn!(%id, %error, "Could not open registered blob");
-            return Err(blob_not_found());
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let Some((record, file)) = opened.filter(|(record, _)| *record == metadata.record) else {
-        return Err(blob_not_found());
-    };
+    let file = open_registered(&state, &metadata.record).await?;
 
     let content_type = HeaderValue::from_str(&metadata.mime_type).map_err(NodeError::internal)?;
     let etag =
@@ -366,17 +388,73 @@ pub(crate) async fn get(
         "attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{encoded}"
     ))
     .map_err(NodeError::internal)?;
-    let body = download_stream(File::from_std(file), record.size_bytes);
+    let body = download_stream(file, metadata.record.size_bytes);
     Ok((
         [
             (CONTENT_TYPE, content_type),
-            (CONTENT_LENGTH, HeaderValue::from(record.size_bytes)),
+            (
+                CONTENT_LENGTH,
+                HeaderValue::from(metadata.record.size_bytes),
+            ),
             (ETAG, etag),
             (CONTENT_DISPOSITION, disposition),
         ],
         body,
     )
         .into_response())
+}
+
+async fn open_registered(state: &NodeState, expected: &BlobRecord) -> Result<File> {
+    let id = &expected.blob_id;
+    let opened = match state.blobs.open_blob(id).await {
+        Ok(opened) => opened,
+        Err(error @ (StorageError::BlobMissing(_) | StorageError::BlobUnverified(_))) => {
+            tracing::warn!(%id, %error, "Could not open registered blob");
+            return Err(blob_not_found());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let Some((_, file)) = opened.filter(|(record, _)| record == expected) else {
+        return Err(blob_not_found());
+    };
+    Ok(File::from_std(file))
+}
+
+pub(crate) async fn open_workflow_blob(
+    state: &NodeState,
+    access: &WorkflowAccess,
+    attachment: &AttachmentRef,
+) -> Result<File> {
+    let access = access.clone();
+    let expected = attachment.clone();
+    let record = state
+        .reads
+        .read(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let now = now_ms()?;
+            let result = (|| {
+                access.require_active(&tx, now)?;
+                let (metadata, owner) =
+                    download_metadata(&tx, &expected.blob_id, now)?.ok_or_else(blob_not_found)?;
+                if owner != access.run_id.as_str() {
+                    return Err(blob_not_found());
+                }
+                if expected.name != metadata.original_name
+                    || expected.mime_type != metadata.mime_type
+                    || expected.sha256 != metadata.sha256
+                    || expected.size_bytes != metadata.record.size_bytes
+                {
+                    return Err(NodeError::new(
+                        ErrorCode::InvalidRequest,
+                        "Attachment metadata does not match the stored file",
+                    ));
+                }
+                Ok(metadata.record)
+            })();
+            Ok(result)
+        })
+        .await??;
+    open_registered(state, &record).await
 }
 
 fn download_stream(file: File, size: u64) -> Body {
@@ -418,9 +496,39 @@ async fn load_download(
     let participant = principal.is_active_participant();
     let actor = principal.actor_id().to_owned();
     let now = now_ms()?;
-    reads.read(move |conn| {
-        let tx = conn.unchecked_transaction()?;
-        let blob = tx.query_row(
+    reads
+        .read(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let blob = download_metadata(&tx, &id, now)?;
+            let Some((metadata, owner)) = blob else {
+                return Ok(Err(blob_not_found()));
+            };
+            let caller_can_read = reader
+                || (participant
+                    && (actor == owner
+                        || tx
+                            .prepare_cached(BLOB_ACL_QUERY)?
+                            .query_row(params![actor, id.as_str()], |row| {
+                                row.get::<_, bool>(0)
+                            })?));
+            Ok(if caller_can_read {
+                Ok(metadata)
+            } else {
+                Err(NodeError::new(
+                    ErrorCode::Forbidden,
+                    "This credential cannot access the blob",
+                ))
+            })
+        })
+        .await?
+}
+
+fn download_metadata(
+    conn: &rusqlite::Connection,
+    id: &BlobId,
+    now: i64,
+) -> rusqlite::Result<Option<(DownloadMetadata, String)>> {
+    conn.query_row(
             "SELECT disk_rel_path,size_bytes,mime_type,sha256,original_name,safe_disk_name,owner_actor_id
              FROM blobs WHERE blob_id = ?1 AND expires_at_ms > ?2 AND deleted_at_ms IS NULL",
             params![id.as_str(), now],
@@ -438,17 +546,7 @@ async fn load_download(
                 },
                 row.get::<_, String>(6)?,
             )),
-        ).optional()?;
-        let Some((metadata, owner)) = blob else { return Ok(Err(blob_not_found())) };
-        let caller_can_read = reader || (participant && (actor == owner || tx.prepare_cached(
-            BLOB_ACL_QUERY,
-        )?.query_row(params![actor, id.as_str()], |row| row.get::<_, bool>(0))?));
-        Ok(if caller_can_read {
-            Ok(metadata)
-        } else {
-            Err(NodeError::new(ErrorCode::Forbidden, "This credential cannot access the blob"))
-        })
-    }).await?
+        ).optional()
 }
 
 #[derive(Debug)]
@@ -463,9 +561,13 @@ fn register_blob(
     actor_id: String,
     mime_type: String,
     operation: Option<Operation>,
+    workflow: Option<WorkflowAccess>,
 ) -> std::result::Result<WriteOutcome<AttachmentRef>, WriteError<RegistrationError>> {
     let domain = |error| WriteError::Domain(RegistrationError::Rejected(error));
     let now = now_ms().map_err(|error| domain(error.into()))?;
+    if let Some(workflow) = workflow {
+        workflow.require_active(tx, now).map_err(domain)?;
+    }
     let attachment = AttachmentRef {
         blob_id: blob.blob_id.clone(),
         name: blob.original_name.clone(),
@@ -722,22 +824,8 @@ fn decode_filename(encoded: &str) -> Result<String> {
     Ok(name.into_owned())
 }
 
-#[derive(Serialize)]
-struct Fingerprint<'a> {
-    name: &'a str,
-    mime_type: &'a str,
-    size_bytes: u64,
-    sha256: &'a str,
-}
-
 fn fingerprint(name: &str, mime_type: &str, size_bytes: u64, sha256: &str) -> Result<String> {
-    canonical_sha256(&Fingerprint {
-        name,
-        mime_type,
-        size_bytes,
-        sha256,
-    })
-    .map_err(NodeError::internal)
+    blob_upload_request_sha256(name, mime_type, size_bytes, sha256).map_err(NodeError::internal)
 }
 
 async fn read_fingerprint(

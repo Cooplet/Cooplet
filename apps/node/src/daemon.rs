@@ -10,6 +10,7 @@ use crate::{
     delivery::DeliveryService,
     http::{NodeState, listener::NodeListener, router},
     operations::OperationBook,
+    workflows::lifecycle::{WorkflowConfig, WorkflowService},
 };
 
 pub struct Node {
@@ -33,7 +34,8 @@ impl Node {
             .blobs()
             .ok_or_else(|| io::Error::other("Node blob storage was not initialized"))?
             .clone();
-        let operations = OperationBook::new(db.clone(), reads.clone());
+        let (shutdown, stopping) = watch::channel(false);
+        let operations = OperationBook::with_shutdown(db.clone(), reads.clone(), stopping);
         let config = AgentConfig {
             node_id: open.info.node_id.clone(),
             endpoint: open.operator.address()?,
@@ -56,6 +58,18 @@ impl Node {
             agents.clone(),
             operations.clone(),
         )?;
+        let workflows = Arc::new(WorkflowService::new(
+            open.auth.clone(),
+            reads.clone(),
+            operations.clone(),
+            agents.clone(),
+            WorkflowConfig {
+                state_dir: open.state_dir.clone(),
+                workspace_dir: open.workspace_dir.clone(),
+                endpoint: open.operator.address()?.into(),
+            },
+            shutdown.clone(),
+        ));
         let bridge = NodeBridge::load(
             open.info.node_id.clone(),
             open.state_dir,
@@ -63,7 +77,6 @@ impl Node {
             reads.clone(),
         )
         .await;
-        let (shutdown, _) = watch::channel(false);
         let state = NodeState {
             info: open.info,
             db,
@@ -75,6 +88,8 @@ impl Node {
             agents,
             delivery,
             bridge,
+            workflows,
+            ask_watchers: Default::default(),
             shutdown,
             tasks: Arc::default(),
         };
@@ -95,16 +110,26 @@ impl Node {
         let _shutdown_bridge = ShutdownBridge(bridge.clone());
         bridge.start(self.state.clone(), self.workspace_dir);
         let mut stopping = self.state.shutdown.subscribe();
-        let state = self.state.clone();
         let listener = NodeListener::new(self.listener, stopping.clone());
         let server =
             axum::serve(listener, router(self.state.clone())).with_graceful_shutdown(async move {
                 let _ = stopping.wait_for(|value| *value).await;
-                quiesce(&state);
             });
-        let result = server.await;
-        self.state.shutdown.send_replace(true);
-        quiesce(&self.state);
+        let mut stopping = self.state.shutdown.subscribe();
+        let (result, ()) = tokio::join!(
+            async {
+                let result = server.await;
+                self.state.shutdown.send_replace(true);
+                result
+            },
+            async {
+                let _ = stopping.wait_for(|value| *value).await;
+                quiesce(&self.state);
+                // Active requests can be waiting for a workflow or its scoped
+                // event stream. Close workflows before waiting on those tasks.
+                self.state.workflows.shutdown().await;
+            }
+        );
         bridge.drain().await;
         self.state.tasks.wait().await;
         let sessions = self.state.agents.shutdown().await;

@@ -8,31 +8,37 @@ mod questions;
 mod queue;
 pub(crate) mod relay;
 mod send;
+mod workflow;
 
 #[cfg(test)]
 mod tests;
 
 pub use model::{MessagePage, MessageView, SendMessageRequest, SendMessageResponse};
+pub(crate) use questions::{local_workflow_deadline, reserve_workflow_question};
 pub(crate) use send::InboundHubMessage;
+pub(crate) use workflow::validate_prompt_attachments;
 
 use std::{
     collections::HashMap,
     hash::Hash,
     io,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
 };
 
-use cooplet_protocol::{AttachmentRef, BlobId, ErrorCode, MessageId, ParticipantId, ThreadId};
+use cooplet_protocol::{
+    AttachmentRef, BlobId, ErrorCode, MessageId, OperationId, ParticipantId, ThreadId,
+};
 use cooplet_storage::{BlobDiskStore, DbActor, ReadPool, StorageError};
 use rusqlite::params;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{RwLock, oneshot, watch};
 
 use crate::{
     auth::Principal,
     clients::AgentService,
     error::{NodeError, Result},
     operations::OperationBook,
+    workflows::lifecycle::WorkflowService,
 };
 
 type Clock = dyn Fn() -> io::Result<i64> + Send + Sync;
@@ -54,6 +60,8 @@ pub struct DeliveryService {
     closing: watch::Sender<bool>,
     activity: RwLock<()>,
     workers: Mutex<HashMap<ParticipantId, bool>>,
+    workflows: OnceLock<Weak<WorkflowService>>,
+    workflow_timers: Mutex<HashMap<OperationId, oneshot::Sender<()>>>,
     pub(crate) relay_locks: KeyedLocks<BlobId>,
     pub(crate) thread_locks: KeyedLocks<(ThreadId, ParticipantId)>,
 }
@@ -98,6 +106,8 @@ impl DeliveryService {
             closing: watch::channel(false).0,
             activity: RwLock::new(()),
             workers: Mutex::default(),
+            workflows: OnceLock::new(),
+            workflow_timers: Mutex::default(),
             relay_locks: KeyedLocks::default(),
             thread_locks: KeyedLocks::default(),
         });

@@ -1,12 +1,15 @@
 use std::{convert::Infallible, fs, path::PathBuf, process::Command, time::Duration};
 
-use cooplet_platform::{PrivateFs, ProcessHandle, ProcessProbe, TerminateOutcome};
-use cooplet_protocol::{AggregateType, BlobId, EventKind, NodeId};
+use cooplet_platform::{AdmissionGuard, PrivateFs, ProcessHandle, ProcessProbe, TerminateOutcome};
+use cooplet_protocol::{AggregateType, BlobId, EventKind, NodeId, OperationId, RunId};
 use cooplet_storage::{BlobInput, GcHooks, StorageConfig, WriteOutcome};
 use rusqlite::params;
 use serde_json::{Value, json};
 
-use crate::config::{NodeConfig, OpenNode};
+use crate::{
+    config::{NodeConfig, OpenNode},
+    operations::{DelegatedOperation, OperationBook, ReceiptLookup},
+};
 
 use super::{
     DAY_MS, NodeGcHooks, append_event, event_frame_too_large, gc::indexed_gc_statements,
@@ -351,30 +354,30 @@ async fn blocked_workflow_survives_gc_until_cleanup_is_verified() -> TestResult 
         tx.execute(
             "INSERT INTO workflow_runs(run_id, workflow_name, entry_path, workspace_dir, initiator_actor_id, state,
                                        runner_pid, runner_pgid, runner_start_token, started_at_ms, updated_at_ms, expires_at_ms)
-             VALUES ('run','example','workflow.ts','.','operator','running',?1,?2,?3,0,0,1000)",
+             VALUES ('run_00000000000000000000000000','example','workflow.ts','.','operator','running',?1,?2,?3,0,0,1000)",
             params![runner_identity.pid, runner_identity.pgid, runner_identity.start_token],
         )?;
         tx.execute(
             "INSERT INTO participants(participant_id, kind, name, state, ephemeral_for_run_id,
                                      process_ownership, runtime_pid, runtime_pgid, runtime_start_token,
                                      created_at_ms, updated_at_ms)
-             VALUES ('attached','agent','attached','idle','run','attached',?1,?2,?3,0,0)",
+             VALUES ('attached','agent','attached','idle','run_00000000000000000000000000','attached',?1,?2,?3,0,0)",
             params![attached_identity.pid, attached_identity.pgid, attached_identity.start_token],
         )?;
         tx.execute_batch(
             "INSERT INTO participants(participant_id, kind, name, state, ephemeral_for_run_id,
                                      process_ownership, adapter_binding_json, created_at_ms, updated_at_ms)
-             VALUES ('managed','agent','managed','starting','run','managed',
+             VALUES ('managed','agent','managed','starting','run_00000000000000000000000000','managed',
                      '{\"core\":{\"lifecycle_block\":{\"kind\":\"spawn_uncertain\",\"boot_id\":\"old\"}}}',0,0);
              INSERT INTO workflow_steps(run_id, step_key, status, result_json, created_at_ms)
-                VALUES ('run','step','completed','{}',0);
+                VALUES ('run_00000000000000000000000000','step','completed','{}',0);
              INSERT INTO operations(operation_id, actor_id, operation_key, kind, request_sha256, state,
                                     created_at_ms, updated_at_ms, expires_at_ms)
-             VALUES ('complete','run','complete','message.send','digest','succeeded',0,0,1000),
-                    ('unknown','run','unknown','message.send','digest','unknown',0,0,1000);
+             VALUES ('complete','run_00000000000000000000000000','complete','message.send','digest','succeeded',0,0,1000),
+                    ('unknown','run_00000000000000000000000000','unknown','message.send','digest','unknown',0,0,1000);
              INSERT INTO participant_credentials(token_id, participant_id, principal_kind, actor_id, scopes_json,
                                                  verifier_hmac, workflow_run_id, created_at_ms)
-             VALUES ('run_token',NULL,'workflow_run','run','[]','digest1','run',0),
+             VALUES ('run_token',NULL,'workflow_run','run_00000000000000000000000000','[]','digest1','run_00000000000000000000000000',0),
                     ('managed_token','managed','participant','managed','[]','digest2',NULL,0),
                     ('attached_token','attached','participant','attached','[]','digest3',NULL,0);",
         )?;
@@ -401,9 +404,9 @@ async fn blocked_workflow_survives_gc_until_cleanup_is_verified() -> TestResult 
         .read(|conn| {
             Ok(conn.query_row(
                 "SELECT state, finished_at_ms, error_json,
-                 (SELECT count(*) FROM operations WHERE actor_id = 'run'),
-                 (SELECT count(*) FROM workflow_steps WHERE run_id = 'run')
-             FROM workflow_runs WHERE run_id = 'run'",
+                 (SELECT count(*) FROM operations WHERE actor_id = 'run_00000000000000000000000000'),
+                 (SELECT count(*) FROM workflow_steps WHERE run_id = 'run_00000000000000000000000000')
+             FROM workflow_runs WHERE run_id = 'run_00000000000000000000000000'",
                 [],
                 |row| {
                     Ok((
@@ -435,7 +438,7 @@ async fn blocked_workflow_survives_gc_until_cleanup_is_verified() -> TestResult 
             Ok(conn.query_row(
                 "SELECT r.finished_at_ms, r.expires_at_ms, r.error_json, p.state, p.runtime_pid
              FROM workflow_runs AS r JOIN participants AS p ON p.ephemeral_for_run_id = r.run_id
-             WHERE r.run_id = 'run' AND p.participant_id = 'managed'",
+             WHERE r.run_id = 'run_00000000000000000000000000' AND p.participant_id = 'managed'",
                 [],
                 |row| {
                     Ok((
@@ -476,13 +479,222 @@ async fn blocked_workflow_survives_gc_until_cleanup_is_verified() -> TestResult 
             Ok(conn.query_row(
                 "SELECT (SELECT count(*) FROM workflow_runs),
                     (SELECT count(*) FROM workflow_steps),
-                    (SELECT count(*) FROM operations WHERE actor_id = 'run')",
+                    (SELECT count(*) FROM operations WHERE actor_id = 'run_00000000000000000000000000')",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?)
         })
         .await?;
     assert_eq!(remaining, (0, 0, 0));
+    node.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_token_cleanup_blocks_only_the_unverifiable_workflow() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = Scratch::new()?;
+    let node = scratch.start().await?;
+    let blocked = RunId::generate()?;
+    let healthy = RunId::generate()?;
+    let workflow_root = PrivateFs::ensure_private_dir(&node.state_dir.join("workflows"))?;
+    let tokens = PrivateFs::ensure_private_dir(&workflow_root.join("tokens"))?;
+    let token_name = format!("{}.token", cooplet_protocol::TokenId::generate()?);
+    let blocked_directory = PrivateFs::ensure_private_dir(&tokens.join(blocked.as_str()))?;
+    let healthy_directory = PrivateFs::ensure_private_dir(&tokens.join(healthy.as_str()))?;
+    for path in [&blocked_directory, &healthy_directory] {
+        PrivateFs::write_private_file_atomic(path, &token_name, b"revoked")?;
+    }
+    let runs = [blocked.clone(), healthy.clone()];
+    node.engine.db().write_sqlite(move |tx| {
+        for id in runs {
+            tx.execute(
+                "INSERT INTO workflow_runs(run_id, workflow_name, entry_path, workspace_dir,
+                     initiator_actor_id, state, error_json, started_at_ms, updated_at_ms, expires_at_ms)
+                 VALUES (?1,'sample','/example/main.ts','/example','operator','interrupted',?2,0,0,0)",
+                params![
+                    id.as_str(),
+                    r#"{"code":"cleanup_unverified","detail":"process_cleanup_unverified","worker_cleanup_confirmed":true}"#,
+                ],
+            )?;
+        }
+        Ok(WriteOutcome::new(()))
+    }).await?;
+    let reads = node.engine.reads();
+    let finished = |blocked: RunId, healthy: RunId| {
+        reads.read(move |conn| {
+            let query = |id: &RunId| {
+                conn.query_row(
+                    "SELECT finished_at_ms FROM workflow_runs WHERE run_id = ?1",
+                    [id.as_str()],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+            };
+            Ok((query(&blocked)?, query(&healthy)?))
+        })
+    };
+
+    fs::set_permissions(&blocked_directory, fs::Permissions::from_mode(0o500))?;
+    let recovered = super::recover(&node.engine, 1, &node.state_dir).await;
+    fs::set_permissions(&blocked_directory, fs::Permissions::from_mode(0o700))?;
+    recovered?;
+    assert!(blocked_directory.join(&token_name).try_exists()?);
+    assert!(!healthy_directory.join(&token_name).try_exists()?);
+    assert_eq!(
+        finished(blocked.clone(), healthy.clone()).await?,
+        (None, Some(1))
+    );
+
+    super::recover(&node.engine, 2, &node.state_dir).await?;
+    assert!(!blocked_directory.join(&token_name).try_exists()?);
+    assert_eq!(finished(blocked, healthy).await?, (Some(2), Some(1)));
+    node.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_launch_without_pid_requires_reboot_proof_and_keeps_command_receipts() -> TestResult
+{
+    let scratch = Scratch::new()?;
+    let node = scratch.start().await?;
+    let book = OperationBook::new(node.engine.db().clone(), node.engine.reads().clone());
+    let local_run = RunId::generate()?;
+    let remote = DelegatedOperation {
+        id: OperationId::generate()?,
+        actor_id: "remote-operator".into(),
+        origin: "hub/node".into(),
+        admission: AdmissionGuard::new(Duration::MAX),
+    };
+    let remote_run = RunId::from_operation(&remote.id);
+    let local_start = book.guard(
+        "local-operator",
+        "start-original",
+        "workflow.start",
+        &local_run,
+    )?;
+    let local_resume = book.guard(
+        "local-operator",
+        "resume-first",
+        "workflow.resume",
+        &local_run,
+    )?;
+    let remote_start = book.guard_delegated(&remote, "workflow.start", &remote_run)?;
+    let remote_cancel = book.guard(
+        "local-operator",
+        "cancel-remote",
+        "workflow.cancel",
+        &remote_run,
+    )?;
+    let (start, resume, delegated, cancel) = (
+        local_start.operation.clone(),
+        local_resume.operation.clone(),
+        remote_start.operation.clone(),
+        remote_cancel.operation.clone(),
+    );
+    let (local, remote) = (local_run.clone(), remote_run.clone());
+    node.engine
+        .db()
+        .write_sqlite(move |tx| {
+            for (operation, id, state, error) in [
+                (&start, &local, "running", None),
+                (
+                    &delegated,
+                    &remote,
+                    "interrupted",
+                    Some(r#"{"code":"cleanup_unverified","detail":"cancellation_requested"}"#),
+                ),
+            ] {
+                operation.reserve(tx, 0, Some(id.as_str()))?;
+                operation.succeed(tx, 0, &json!({"run_id": id, "state": "running"}))?;
+                tx.execute(
+                    "INSERT INTO workflow_runs(run_id, workflow_name, entry_path, workspace_dir,
+                     initiator_actor_id, operation_id, state, error_json, attempt_boot_id,
+                     started_at_ms, updated_at_ms, expires_at_ms)
+                 VALUES (?1, 'sample', '/example/main.ts', '/example', ?2, ?3, ?4, ?5,
+                         'previous-boot', 0, 0, 0)",
+                    params![
+                        id.as_str(),
+                        operation.actor_id,
+                        operation.id.as_str(),
+                        state,
+                        error,
+                    ],
+                )?;
+            }
+            resume.reserve(tx, 0, Some(local.as_str()))?;
+            resume.succeed(tx, 0, &json!({"run_id": local, "state": "running"}))?;
+            cancel.reserve(tx, 0, Some(remote.as_str()))?;
+            Ok(WriteOutcome::new(()))
+        })
+        .await?;
+
+    recover_with_boot_id(&node.engine, 1, Some("previous-boot".into())).await?;
+    let after_retention = 40 * DAY_MS;
+    node.engine.gc_once(after_retention).await?;
+    let blocked: u64 = node
+        .engine
+        .reads()
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM workflow_runs
+             WHERE state = 'interrupted' AND runner_pid IS NULL AND finished_at_ms IS NULL",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await?;
+    assert_eq!(blocked, 2);
+    assert!(matches!(
+        book.lookup_state(&remote_cancel.operation).await?,
+        ReceiptLookup::Pending { .. }
+    ));
+    for (receipt, id) in [
+        (&local_start, &local_run),
+        (&local_resume, &local_run),
+        (&remote_start, &remote_run),
+    ] {
+        assert_eq!(
+            book.lookup(&receipt.operation).await?,
+            Some(json!({"run_id": id, "state": "running"})),
+        );
+    }
+
+    recover_with_boot_id(&node.engine, after_retention, Some("new-boot".into())).await?;
+    let for_read = local_run.clone();
+    assert!(
+        node.engine
+            .reads()
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT (state = 'interrupted' AND finished_at_ms = ?2)
+                 FROM workflow_runs WHERE run_id = ?1",
+                    params![for_read.as_str(), after_retention],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .await?
+    );
+    assert_eq!(
+        book.lookup(&remote_cancel.operation).await?,
+        Some(json!({"run_id": remote_run, "state": "cancelled"})),
+    );
+    node.engine
+        .gc_once(after_retention + 30 * DAY_MS - 1)
+        .await?;
+    assert_eq!(
+        book.lookup(&local_resume.operation).await?,
+        Some(json!({"run_id": local_run, "state": "running"})),
+    );
+    assert_eq!(
+        book.lookup(&remote_start.operation).await?,
+        Some(json!({"run_id": remote_run, "state": "running"})),
+    );
+    node.engine.gc_once(after_retention + 30 * DAY_MS).await?;
+    assert!(book.lookup(&local_start.operation).await?.is_none());
+    assert!(book.lookup(&local_resume.operation).await?.is_none());
+    assert!(book.lookup(&remote_start.operation).await?.is_none());
+    assert!(book.lookup(&remote_cancel.operation).await?.is_none());
     node.engine.shutdown().await?;
     Ok(())
 }
@@ -839,11 +1051,11 @@ async fn reboot_unblocks_ephemeral_managed_participant_even_with_runtime_pid() -
             tx.execute_batch(
                 "INSERT INTO workflow_runs(run_id, workflow_name, entry_path, workspace_dir, initiator_actor_id, state,
                                            runner_pid, runner_pgid, runner_start_token, started_at_ms, updated_at_ms, expires_at_ms)
-                 VALUES ('run_ephem','demo','w.ts','.','operator','interrupted',999999,999999,'linux:00000000-0000-0000-0000-000000000000:1',0,0,1000);
+                 VALUES ('run_00000000000000000000000001','demo','w.ts','.','operator','interrupted',999999,999999,'linux:00000000-0000-0000-0000-000000000000:1',0,0,1000);
                  INSERT INTO participants(participant_id, kind, name, state, ephemeral_for_run_id,
                                           process_ownership, runtime_pid, runtime_pgid, runtime_start_token,
                                           adapter_binding_json, created_at_ms, updated_at_ms)
-                 VALUES ('ephem_pid','agent','ephem_pid','unknown','run_ephem','managed',
+                 VALUES ('ephem_pid','agent','ephem_pid','unknown','run_00000000000000000000000001','managed',
                          888888,888888,'linux:00000000-0000-0000-0000-000000000000:2',
                          '{\"core\":{\"lifecycle_block\":{\"kind\":\"cleanup_unverified\",\"boot_id\":\"prev-boot\"}}}',0,0);",
             )?;

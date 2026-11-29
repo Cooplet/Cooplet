@@ -5,7 +5,7 @@ use cooplet_protocol::{
     SourceKind,
 };
 use cooplet_storage::EventNotice;
-use rusqlite::{Row, Transaction, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -154,7 +154,11 @@ fn insert_event(
         "UPDATE node_meta SET events_head_seq = ?1 WHERE id = 1",
         [seq],
     )?;
-    Ok(EventNotice { seq, kind })
+    Ok(EventNotice {
+        seq,
+        kind,
+        aggregate_id: aggregate_id.into(),
+    })
 }
 
 fn check_event_frame(event: &EventEnvelope) -> rusqlite::Result<()> {
@@ -207,7 +211,7 @@ pub(super) fn participant_event(
     } else {
         EventKind::ParticipantStateChanged
     };
-    let payload = json!({
+    let mut payload = json!({
         "node_id": node_id,
         "participant_id": participant_id,
         "name": name,
@@ -215,6 +219,18 @@ pub(super) fn participant_event(
         "intake_state": state.intake_state(),
         "reason": reason,
     });
+    if let Some(generation) = tx
+        .query_row(
+            "SELECT generation FROM participants WHERE participant_id = ?1
+             AND kind = 'agent' AND process_ownership = 'managed'
+             AND ephemeral_for_run_id IS NOT NULL",
+            [participant_id],
+            |row| row.get::<_, u64>(0),
+        )
+        .optional()?
+    {
+        payload["generation"] = json!(generation);
+    }
     insert_event(
         tx,
         node_id,

@@ -6,14 +6,19 @@ use std::{
     },
 };
 
-use cooplet_platform::{MonoClock, MonoInstant};
+use cooplet_platform::{AdmissionGuard, MonoClock, MonoInstant};
 use cooplet_protocol::{
     BridgeFrame, ErrorCode, NodeRequestCaller, NodeRequestPayload, NodeResponsePayload,
-    NodeRpcOperation, OperationId, ProtocolError,
+    NodeRpcOperation, NodeRpcOutcome, NodeRpcResult, OperationId, ProtocolError, RunId,
+    WorkflowBlobCaller, WorkflowLaunchOrigin,
 };
+use rusqlite::{OptionalExtension, params};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use crate::error::{NodeError, Result};
+use crate::{
+    error::{NodeError, Result},
+    operations::admission_expired,
+};
 
 use super::{NodeBridge, offline, session::Outbound, wait_deadline};
 
@@ -73,6 +78,11 @@ impl ReverseRequest {
         !clock.is_expired(self.ticket.deadline)
             && self
                 .ticket
+                .admission
+                .as_ref()
+                .is_none_or(|guard| !guard.is_expired())
+            && self
+                .ticket
                 .phase
                 .compare_exchange(WAITING, SENT, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
@@ -81,6 +91,7 @@ impl ReverseRequest {
 
 struct PendingReply {
     deadline: MonoInstant,
+    admission: Option<AdmissionGuard>,
     phase: Arc<AtomicU8>,
     reply: oneshot::Sender<NodeResponsePayload>,
     _slot: OwnedSemaphorePermit,
@@ -146,6 +157,27 @@ impl NodeBridge {
         caller: NodeRequestCaller,
         operation: NodeRpcOperation,
     ) -> Result<NodeResponsePayload> {
+        self.request_inner(caller, operation, None).await
+    }
+
+    pub(crate) async fn request_with_admission(
+        &self,
+        caller: NodeRequestCaller,
+        operation: NodeRpcOperation,
+        admission: AdmissionGuard,
+    ) -> Result<NodeResponsePayload> {
+        self.request_inner(caller, operation, Some(admission)).await
+    }
+
+    async fn request_inner(
+        &self,
+        caller: NodeRequestCaller,
+        operation: NodeRpcOperation,
+        admission: Option<AdmissionGuard>,
+    ) -> Result<NodeResponsePayload> {
+        if admission.as_ref().is_some_and(AdmissionGuard::is_expired) {
+            return Err(admission_expired());
+        }
         if *self.shutdown.borrow() {
             return Err(offline());
         }
@@ -193,6 +225,7 @@ impl NodeBridge {
             cut,
             ticket: PendingReply {
                 deadline,
+                admission: admission.clone(),
                 phase,
                 reply,
                 _slot: slot,
@@ -220,9 +253,99 @@ impl NodeBridge {
                     ErrorCode::DeliveryUnknown,
                     "The Hub may have applied the request before the bridge stopped waiting",
                 )
+            } else if admission.as_ref().is_some_and(AdmissionGuard::is_expired) {
+                admission_expired()
             } else {
                 offline()
             }
+        })
+    }
+
+    pub(crate) async fn workflow_caller(&self, run_id: &RunId) -> Result<NodeRequestCaller> {
+        let hub = self.connection()?;
+        let participant = run_id.system_participant();
+        let run_id = run_id.clone();
+        let context = self.context.as_ref().ok_or_else(offline)?;
+        let id = run_id.clone();
+        let row: Option<(u64, Option<String>)> =
+            context
+                .reads
+                .read(move |db| {
+                    Ok(db.prepare_cached(
+                "SELECT p.generation, r.origin_json FROM workflow_runs r, participants p
+                 WHERE r.run_id = ?1 AND r.state = 'running' AND r.runner_pid IS NOT NULL
+                   AND p.participant_id = ?2 AND p.kind = 'system' AND p.state = 'idle'",
+            )?.query_row(params![id.as_str(), participant.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            }).optional()?)
+                })
+                .await?;
+        let (attempt_generation, origin) = row.ok_or_else(|| {
+            NodeError::new(ErrorCode::Forbidden, "The workflow attempt is not active")
+        })?;
+        let origin = origin
+            .as_deref()
+            .map(serde_json::from_str::<WorkflowLaunchOrigin>)
+            .transpose()
+            .map_err(NodeError::internal)?;
+        if origin.as_ref().is_some_and(|origin| {
+            &origin.hub_id != hub.hub_id() || &origin.issued_node_id != hub.node_id()
+        }) {
+            return Err(NodeError::new(
+                ErrorCode::Forbidden,
+                "The workflow was launched through a different Hub binding",
+            ));
+        }
+        Ok(NodeRequestCaller::WorkflowRun {
+            run_id,
+            attempt_generation,
+            origin: origin.map(Box::new),
+        })
+    }
+
+    pub(crate) async fn workflow_blob_caller(&self, run_id: &RunId) -> Result<WorkflowBlobCaller> {
+        let hub = self.connection()?;
+        let session_epoch = self.session.borrow().as_ref().ok_or_else(offline)?.epoch;
+        let caller = self.workflow_caller(run_id).await?;
+        let NodeRequestCaller::WorkflowRun {
+            run_id,
+            attempt_generation,
+            origin,
+        } = &caller
+        else {
+            return Err(NodeError::internal("Expected workflow caller"));
+        };
+        // The reverse request is ordered after earlier participant events. HTTP has its own
+        // transport and must wait for the Hub to apply the same roster cut.
+        match self
+            .request(caller.clone(), NodeRpcOperation::WorkflowAttest {})
+            .await?
+            .outcome
+        {
+            NodeRpcOutcome::Result {
+                result: NodeRpcResult::WorkflowAttest {},
+            } => {}
+            NodeRpcOutcome::Problem { problem } => return Err(NodeError(Box::new(problem))),
+            _ => {
+                return Err(NodeError::internal(
+                    "Unexpected workflow attestation response",
+                ));
+            }
+        }
+        if self
+            .session
+            .borrow()
+            .as_ref()
+            .is_none_or(|session| session.epoch != session_epoch)
+        {
+            return Err(offline());
+        }
+        Ok(WorkflowBlobCaller {
+            run_id: run_id.clone(),
+            attempt_generation: *attempt_generation,
+            generation: hub.generation(),
+            session_epoch,
+            origin: origin.clone(),
         })
     }
 
@@ -264,6 +387,7 @@ mod tests {
             cut: 10,
             ticket: PendingReply {
                 deadline: MonoInstant::from_millis(10),
+                admission: None,
                 phase,
                 reply,
                 _slot: slots.clone().try_acquire_owned()?,

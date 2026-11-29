@@ -1,0 +1,96 @@
+{
+  "attachment": {
+    "blob_id": "blob_00000000000000000000000001",
+    "name": "demo.txt",
+    "mime_type": "text/plain",
+    "size_bytes": 4,
+    "sha256": "2a97516c354b68848cdbd8f54a226a0a55b21ed138e207ad6c5cbb9c00aa5aea"
+  },
+  "send_receipts": [
+    {
+      "operation_id": "op_00000000000000000000000002",
+      "message_id": "msg_00000000000000000000000003",
+      "delivery_state": "accepted",
+      "in_reply_to": "msg_00000000000000000000000004"
+    },
+    {
+      "operation_id": "op_00000000000000000000000005",
+      "delivery_state": "dispatched"
+    }
+  ],
+  "posts": [
+    {
+      "seq": 1,
+      "post_id": "msg_00000000000000000000000004",
+      "author_actor_id": "run_00000000000000000000000000",
+      "author_kind": "service",
+      "author_handle": "workflow",
+      "body": "Choose a route",
+      "mentions": [],
+      "attachments": [],
+      "question": {
+        "prompt": "Choose a route",
+        "mode": "single",
+        "options": [
+          { "id": "yes", "label": "Continue", "description": "Continue automatically" },
+          { "id": "no", "label": "Stop" }
+        ],
+        "allow_free_text": false,
+        "expires_at_ms": 50
+      },
+      "created_at_ms": 1
+    },
+    {
+      "seq": 2,
+      "post_id": "msg_00000000000000000000000003",
+      "author_actor_id": "usr_00000000000000000000000001",
+      "author_kind": "human",
+      "author_handle": "operator",
+      "in_reply_to_post_id": "msg_00000000000000000000000004",
+      "body": "Continue",
+      "mentions": [],
+      "attachments": [
+        {
+          "blob_id": "blob_00000000000000000000000001",
+          "name": "demo.txt",
+          "mime_type": "text/plain",
+          "size_bytes": 4,
+          "sha256": "2a97516c354b68848cdbd8f54a226a0a55b21ed138e207ad6c5cbb9c00aa5aea"
+        }
+      ],
+      "answer": { "selected_option_ids": ["yes"] },
+      "created_at_ms": 2
+    }
+  ],
+  "turn_results": [
+    { "status": "completed", "text": "Built", "structured": { "files": ["work.ts"] } },
+    { "status": "cancelled", "text": "" }
+  ],
+  "pin": {
+    "post_id": "msg_00000000000000000000000003",
+    "expected_version": 1,
+    "value_json": { "ready": true }
+  },
+  "operation": {
+    "state": "succeeded",
+    "operation_id": "op_00000000000000000000000002",
+    "result": { "status": "completed", "text": "Built", "structured": { "files": ["work.ts"] } }
+  },
+  "event": {
+    "type": "event",
+    "event": {
+      "seq": 19,
+      "event_id": "evt_00000000000000000000000000",
+      "source_kind": "node",
+      "source_id": "node_00000000000000000000000002",
+      "kind": "workflow.operation_finished",
+      "aggregate_type": "workflow_run",
+      "aggregate_id": "run_00000000000000000000000000",
+      "actor_id": "run_00000000000000000000000000",
+      "created_at_ms": 17,
+      "payload": { "operation_id": "op_00000000000000000000000002" }
+    }
+  },
+  "step_key": "a",
+  "first_effect_key": "6afc5313f9f2804cbdfcc1d4f6f4f817a6fd7bd9040fb88d4526c984d780eb27"
+}

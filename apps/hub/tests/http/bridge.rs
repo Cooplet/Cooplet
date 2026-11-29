@@ -140,6 +140,7 @@ fn agent_roster(participant_id: ParticipantId) -> RosterSyncPayload {
         action_hint: None,
         summary: None,
         can_respond_remotely: None,
+        workflow: None,
     });
     initial
 }
@@ -265,6 +266,7 @@ async fn bridge_snapshot_is_atomic_and_same_node_replacement_reuses_capacity() -
         action_hint: None,
         summary: Some("Proceed?".into()),
         can_respond_remotely: Some(true),
+        workflow: None,
     };
     let mut initial = roster();
     initial.participants.push(member.clone());
@@ -647,6 +649,7 @@ async fn roster_caps_event_batching_awaiting_approval_declaration_and_delete_bod
                 action_hint: Some("Approve shell".into()),
                 summary: Some("Run command".into()),
                 can_respond_remotely: Some(true),
+                workflow: None,
             },
         },
     )

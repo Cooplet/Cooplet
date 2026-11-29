@@ -244,18 +244,24 @@ pub(super) fn participant_event(
     mut payload: Value,
     events: &mut Vec<EventNotice>,
 ) -> rusqlite::Result<()> {
-    let (node_id, name, state): (String, String, String) = tx.query_row(
-        "SELECT n.node_id, p.name, p.state FROM participants p CROSS JOIN node_meta n
+    let (node_id, name, state, workflow_generation): (String, String, String, Option<u64>) = tx
+        .query_row(
+            "SELECT n.node_id, p.name, p.state, CASE WHEN p.process_ownership = 'managed'
+            AND p.ephemeral_for_run_id IS NOT NULL THEN p.generation END
+         FROM participants p CROSS JOIN node_meta n
          WHERE p.participant_id = ?1 AND n.id = 1",
-        [id.as_str()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
+            [id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
     let state: ParticipantState = state.parse().map_err(bad_data)?;
     payload["node_id"] = json!(node_id);
     payload["participant_id"] = json!(id);
     payload["name"] = json!(name);
     payload["state"] = json!(state);
     payload["intake_state"] = json!(state.intake_state());
+    if let Some(generation) = workflow_generation {
+        payload["generation"] = json!(generation);
+    }
     events.push(append_event(
         tx,
         now,

@@ -9,20 +9,22 @@
   "sideEffects": false,
   "exports": {
     ".": {
-      "types": "./dist/index.d.mts",
+      "types": "./dist/index.d.ts",
       "default": "./dist/index.mjs"
     },
     "./package.json": "./package.json"
   },
   "scripts": {
-    "check": "devkit-verify && pnpm run format:check && pnpm run lint && pnpm run typecheck",
-    "format:check": "prettier --check . \"!package.json\" \"!pnpm-lock.yaml\" \"!pnpm-workspace.yaml\" \"!dist/**\" \"!release/**\" \"!coverage/**\" \"!**/.worktrees/**\"",
-    "format": "prettier --write . \"!package.json\" \"!pnpm-lock.yaml\" \"!pnpm-workspace.yaml\" \"!dist/**\" \"!release/**\" \"!coverage/**\" \"!**/.worktrees/**\"",
+    "check": "devkit-verify && pnpm run format:check && pnpm run lint && pnpm run typecheck && pnpm run bundle:check && pnpm run test",
+    "format:check": "prettier --check . \"!package.json\" \"!pnpm-lock.yaml\" \"!pnpm-workspace.yaml\" \"!dist/**\" \"!bundle/**\" \"!release/**\" \"!coverage/**\" \"!**/.worktrees/**\"",
+    "format": "prettier --write . \"!package.json\" \"!pnpm-lock.yaml\" \"!pnpm-workspace.yaml\" \"!dist/**\" \"!bundle/**\" \"!release/**\" \"!coverage/**\" \"!**/.worktrees/**\"",
     "lint": "eslint --max-warnings 0 .",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p tsconfig.example.json",
     "fix": "pnpm run format && eslint --max-warnings 0 --fix . && pnpm run format",
     "test": "vitest run --config vitest.config.mjs",
-    "build": "tsdown && devkit-verify --pack",
+    "bundle:check": "tsdown && node scripts/bundle.mjs",
+    "bundle:update": "tsdown && node scripts/bundle.mjs --write",
+    "build": "pnpm run bundle:check && devkit-verify --pack",
     "package": "devkit-pack"
   },
   "devDependencies": {
@@ -43,7 +45,8 @@
     ],
     "typecheckConfigs": [
       "tsconfig.json",
-      "tsconfig.test.json"
+      "tsconfig.test.json",
+      "tsconfig.example.json"
     ],
     "boundaries": {
       "forbidCrossAppImports": true

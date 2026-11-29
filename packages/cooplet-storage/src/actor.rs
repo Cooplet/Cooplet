@@ -17,17 +17,38 @@ use crate::{
 
 /// Lightweight wake-up emitted after a transaction commits an event row.
 /// Subscribers read full envelopes from `ReadPool`, keeping the broadcast ring
-/// fixed-size regardless of payload sizes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// independent of payload sizes.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventNotice {
     pub seq: u64,
     pub kind: EventKind,
+    pub aggregate_id: Arc<str>,
 }
 
 #[derive(Debug)]
 pub struct WriteOutcome<T> {
     pub value: T,
     pub events: Vec<EventNotice>,
+    witness: Option<CommitWitness>,
+}
+
+#[derive(Debug)]
+struct CommitWitness {
+    query: &'static str,
+    params: Vec<rusqlite::types::Value>,
+}
+
+impl CommitWitness {
+    fn is_present(&self, db: &Connection) -> bool {
+        let check = || {
+            let mut stmt = db.prepare(self.query)?;
+            if !stmt.readonly() || stmt.column_count() != 1 {
+                return Ok(false);
+            }
+            stmt.exists(rusqlite::params_from_iter(&self.params))
+        };
+        check().unwrap_or(false)
+    }
 }
 
 impl<T> WriteOutcome<T> {
@@ -35,11 +56,33 @@ impl<T> WriteOutcome<T> {
         Self {
             value,
             events: Vec::new(),
+            witness: None,
         }
     }
 
     pub fn with_events(value: T, events: Vec<EventNotice>) -> Self {
-        Self { value, events }
+        Self {
+            value,
+            events,
+            witness: None,
+        }
+    }
+
+    /// Reconcile a failed COMMIT before transferring this value to its caller.
+    /// The read-only query must return a row only for a change uniquely made
+    /// by this transaction, for example `SELECT 1 FROM receipts WHERE id = ?1`
+    /// after inserting a fresh receipt ID. An absence must yield zero rows.
+    /// SQLite runs the query only after an error and outside the transaction.
+    pub fn with_commit_witness(
+        mut self,
+        query: &'static str,
+        params: impl IntoIterator<Item = rusqlite::types::Value>,
+    ) -> Self {
+        self.witness = Some(CommitWitness {
+            query,
+            params: params.into_iter().collect(),
+        });
+        self
     }
 }
 
@@ -201,6 +244,7 @@ impl DbActor {
                 let WriteOutcome {
                     value,
                     events: committed,
+                    witness,
                 } = match write(&tx) {
                     Ok(outcome) => outcome,
                     Err(error) => {
@@ -211,20 +255,22 @@ impl DbActor {
                     }
                 };
                 if let Err(error) = tx.commit() {
-                    if !committed.is_empty() {
-                        // Subscribers reconcile from SQLite. Never announce these rows as committed.
-                        uncertain_commit.send_replace(());
-                    }
                     if !conn.is_autocommit() {
                         let _ = conn.execute_batch("ROLLBACK");
+                    }
+                    if !conn.is_autocommit() || !witness.is_some_and(|proof| proof.is_present(conn))
+                    {
+                        if !committed.is_empty() {
+                            uncertain_commit.send_replace(());
+                        }
                         if !conn.is_autocommit() {
                             return Err(StorageError::WriteOutcomeUnknown.into());
                         }
+                        return Err(match StorageError::from(error) {
+                            StorageError::Sqlite(error) => StorageError::CommitFailed(error).into(),
+                            error => error.into(),
+                        });
                     }
-                    return Err(match StorageError::from(error) {
-                        StorageError::Sqlite(error) => StorageError::CommitFailed(error).into(),
-                        error => error.into(),
-                    });
                 }
                 for event in committed {
                     let _ = events.send(event);

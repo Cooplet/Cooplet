@@ -44,6 +44,7 @@ event_kinds! {
     WorkflowRunFinished => "workflow.run_finished",
     WorkflowStepStarted => "workflow.step_started",
     WorkflowStepCompleted => "workflow.step_completed",
+    WorkflowOperationFinished => "workflow.operation_finished",
     WorkflowLog => "workflow.log",
 }
 

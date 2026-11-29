@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     path::{Path, PathBuf},
 };
 
@@ -8,7 +8,8 @@ use cooplet_protocol::{
     MAX_ROSTER_BYTES, MAX_ROSTER_CATALOG_BYTES, MAX_ROSTER_FENCE_BYTES, MAX_ROSTER_FENCES,
     MAX_ROSTER_FRAMES, MAX_ROSTER_PARTICIPANT_BYTES, MAX_ROSTER_TEMPLATE_BYTES,
     MAX_ROSTER_TEMPLATES, MAX_WS_FRAME_BYTES, ParticipantId, ParticipantKind, ParticipantState,
-    ParticipantWire, RosterSyncPayload, TemplateSummary, ThreadFenceReport, validate_actor_handle,
+    ParticipantWire, RosterSyncPayload, RunId, TemplateSummary, ThreadFenceReport,
+    WorkflowLaunchOrigin, WorkflowParticipantWire, WorkflowSummary, validate_actor_handle,
     validate_display_name,
 };
 use cooplet_storage::ReadPool;
@@ -19,21 +20,29 @@ use crate::{
     clients::{PendingApprovalRecord, list_template_summaries},
     error::{NodeError, Result},
     now_ms,
+    workflows::discovery,
 };
 
 use super::{HubConnection, execution};
 
 pub(super) const MAX_PARTICIPANTS: usize = 4096;
 
-const PARTICIPANT_COLUMNS: &str = "participant_id, kind, name, client_kind, workspace_dir,
-    state, capabilities_json, CASE WHEN state = 'awaiting_approval'
-    THEN json_extract(adapter_binding_json, '$.core.pending_approval') END";
+const PARTICIPANTS: &str =
+    "SELECT p.participant_id, p.kind, p.name, p.client_kind, p.workspace_dir,
+    p.state, p.capabilities_json, CASE WHEN p.state = 'awaiting_approval'
+    THEN json_extract(p.adapter_binding_json, '$.core.pending_approval') END,
+    p.generation, w.run_id, w.origin_json,
+    (p.process_ownership = 'managed' AND p.ephemeral_for_run_id IS NOT NULL)
+    FROM participants p LEFT JOIN workflow_runs w
+    ON p.kind = 'system' AND w.run_id = 'run_' || substr(p.participant_id, 6)";
 
 pub(super) struct Snapshot {
     pub(super) cursor: u64,
-    pub(super) participants: HashSet<ParticipantId>,
+    pub(super) participants: ProjectedParticipants,
     pub(super) frames: Vec<String>,
 }
+
+pub(super) type ProjectedParticipants = HashMap<ParticipantId, Option<u64>>;
 
 pub(super) async fn capture(
     reads: &ReadPool,
@@ -42,14 +51,14 @@ pub(super) async fn capture(
     epoch: u64,
     hello: HelloAckPayload,
 ) -> Result<Snapshot> {
-    let templates = templates(workspace.to_owned()).await?;
+    let (templates, workflows) = catalog(workspace.to_owned()).await?;
     let hub_id = hub.hub_id().clone();
     let node_id = hub.node_id().clone();
     let now = now_ms()?;
 
     reads
         .read(move |conn| {
-            Ok(build_snapshot(conn, epoch, templates, |tx| {
+            Ok(build_snapshot(conn, epoch, templates, workflows, |tx| {
                 execution::receipts(tx, &hub_id, &node_id, &hello.pending_op_ids, now)
             }))
         })
@@ -60,15 +69,19 @@ fn build_snapshot(
     conn: &Connection,
     epoch: u64,
     templates: Vec<TemplateSummary>,
+    workflows: Vec<WorkflowSummary>,
     receipts: impl FnOnce(&Connection) -> rusqlite::Result<Vec<CommandResPayload>>,
 ) -> Result<Snapshot> {
     let tx = conn.unchecked_transaction()?;
     let cursor = head(&tx)?;
-    let mut participants = HashSet::new();
+    let mut participants = ProjectedParticipants::new();
     let mut builder = Builder::new(epoch)?;
     {
         let mut statement = tx.prepare(&format!(
-            "SELECT {PARTICIPANT_COLUMNS} FROM participants ORDER BY participant_id LIMIT ?1"
+            "{PARTICIPANTS}
+             WHERE p.state != 'stopped' OR (w.run_id IS NULL AND NOT
+                 (p.process_ownership = 'managed' AND p.ephemeral_for_run_id IS NOT NULL))
+             ORDER BY p.participant_id LIMIT ?1"
         ))?;
         let mut rows = statement.query([MAX_PARTICIPANTS + 1])?;
         while let Some(row) = rows.next()? {
@@ -76,12 +89,21 @@ fn build_snapshot(
                 return Err(roster_limit());
             }
             let participant = participant_row(row)?;
-            participants.insert(participant.participant_id.clone());
+            participants.insert(
+                participant.participant_id.clone(),
+                participant
+                    .workflow
+                    .as_ref()
+                    .map(WorkflowParticipantWire::generation),
+            );
             builder.push(RequiredEntry::Participant(participant))?;
         }
     }
     for template in templates {
         builder.push(RequiredEntry::Template(template))?;
+    }
+    for workflow in workflows {
+        builder.push(RequiredEntry::Workflow(workflow))?;
     }
     let mut fences = 0usize;
     execution::visit_fences(&tx, |fence| {
@@ -101,23 +123,35 @@ fn build_snapshot(
     })
 }
 
-async fn templates(workspace: PathBuf) -> Result<Vec<TemplateSummary>> {
+async fn catalog(workspace: PathBuf) -> Result<(Vec<TemplateSummary>, Vec<WorkflowSummary>)> {
     tokio::task::spawn_blocking(move || {
         let templates = list_template_summaries(&workspace)?;
         #[derive(Serialize)]
         struct Catalog<'a> {
             templates: &'a [TemplateSummary],
-            workflows: [(); 0],
+            workflows: &'a [WorkflowSummary],
         }
-        if templates.len() > MAX_ROSTER_TEMPLATES
-            || encoded_size(&Catalog {
-                templates: &templates,
-                workflows: [],
-            })? > MAX_ROSTER_CATALOG_BYTES
-        {
+        let mut bytes = encoded_size(&Catalog {
+            templates: &templates,
+            workflows: &[],
+        })?;
+        if templates.len() > MAX_ROSTER_TEMPLATES || bytes > MAX_ROSTER_CATALOG_BYTES {
             return Err(roster_limit());
         }
-        Ok(templates)
+        let mut workflows = Vec::new();
+        let discovered = discovery::catalog(&workspace).unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not read the workflow catalog");
+            Vec::new()
+        });
+        for workflow in discovered {
+            bytes += encoded_size(&workflow)? + usize::from(!workflows.is_empty());
+            if bytes > MAX_ROSTER_CATALOG_BYTES {
+                tracing::warn!("The workflow catalog exceeded the bridge byte limit");
+                break;
+            }
+            workflows.push(workflow);
+        }
+        Ok((templates, workflows))
     })
     .await
     .map_err(NodeError::internal)?
@@ -135,11 +169,9 @@ pub(super) fn lookup_participant(
     conn: &Connection,
     participant_id: &ParticipantId,
 ) -> rusqlite::Result<Option<ParticipantWire>> {
-    conn.prepare_cached(&format!(
-        "SELECT {PARTICIPANT_COLUMNS} FROM participants WHERE participant_id = ?1"
-    ))?
-    .query_row([participant_id.as_str()], participant_row)
-    .optional()
+    conn.prepare_cached(&format!("{PARTICIPANTS} WHERE p.participant_id = ?1"))?
+        .query_row([participant_id.as_str()], participant_row)
+        .optional()
 }
 
 fn participant_row(row: &Row<'_>) -> rusqlite::Result<ParticipantWire> {
@@ -166,6 +198,7 @@ fn participant_row(row: &Row<'_>) -> rusqlite::Result<ParticipantWire> {
         action_hint: None,
         summary: None,
         can_respond_remotely: None,
+        workflow: workflow_participant(row)?,
     };
     if let Some(wait) = binding {
         participant.wait_kind = Some(wait.kind);
@@ -175,6 +208,29 @@ fn participant_row(row: &Row<'_>) -> rusqlite::Result<ParticipantWire> {
         participant.can_respond_remotely = Some(wait.can_respond_remotely);
     }
     Ok(participant)
+}
+
+fn workflow_participant(row: &Row<'_>) -> rusqlite::Result<Option<WorkflowParticipantWire>> {
+    let generation = row.get(8)?;
+    if let Some(run_id) = row.get::<_, Option<String>>(9)? {
+        let run_id = RunId::parse(&run_id).map_err(bad_data)?;
+        let origin_fingerprint = row
+            .get::<_, Option<String>>(10)?
+            .map(|origin| serde_json::from_str::<WorkflowLaunchOrigin>(&origin))
+            .transpose()
+            .map_err(bad_data)?
+            .map(|origin| origin.roster_fingerprint())
+            .transpose()
+            .map_err(bad_data)?;
+        return Ok(Some(WorkflowParticipantWire::System {
+            run_id,
+            generation,
+            origin_fingerprint,
+        }));
+    }
+    Ok(row
+        .get::<_, bool>(11)?
+        .then_some(WorkflowParticipantWire::Ephemeral { generation }))
 }
 
 pub(super) fn participant_name(id: &ParticipantId, kind: ParticipantKind, name: String) -> String {
@@ -190,6 +246,7 @@ pub(super) fn participant_name(id: &ParticipantId, kind: ParticipantKind, name: 
 enum RequiredEntry {
     Participant(ParticipantWire),
     Template(TemplateSummary),
+    Workflow(WorkflowSummary),
     Fence(ThreadFenceReport),
 }
 
@@ -198,6 +255,10 @@ impl RequiredEntry {
         let (size, limit) = match self {
             Self::Participant(row) => (encoded_size(row)?, MAX_ROSTER_PARTICIPANT_BYTES),
             Self::Template(row) => (encoded_size(row)?, MAX_ROSTER_TEMPLATE_BYTES),
+            Self::Workflow(row) => (
+                encoded_size(row)?,
+                cooplet_protocol::MAX_ROSTER_WORKFLOW_BYTES,
+            ),
             Self::Fence(row) => (encoded_size(row)?, MAX_ROSTER_FENCE_BYTES),
         };
         if size > limit {
@@ -211,6 +272,7 @@ impl RequiredEntry {
         match self {
             Self::Participant(row) => chunk.participants.push(row),
             Self::Template(row) => chunk.templates.push(row),
+            Self::Workflow(row) => chunk.workflows.push(row),
             Self::Fence(row) => chunk.unresolved_thread_fences.push(row),
         }
     }
@@ -328,6 +390,63 @@ pub(super) fn bad_data(error: impl std::error::Error + Send + Sync + 'static) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roster_limit_counts_only_live_workflow_participants()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(crate::storage::MIGRATIONS[0].sql)?;
+        let node_id = cooplet_protocol::NodeId::from_parts(0, [0; 10])?;
+        db.execute(
+            "INSERT INTO node_meta (id, node_id, display_name, created_at_ms, updated_at_ms)
+                    VALUES (1, ?1, 'Test Node', 1, 1)",
+            [node_id.as_str()],
+        )?;
+        let tx = db.transaction()?;
+        for index in 1..=MAX_PARTICIPANTS + 1 {
+            let stamp = u64::try_from(index)?;
+            let run = RunId::from_parts(stamp, [0; 10])?;
+            let ephemeral = ParticipantId::from_parts(stamp, [1; 10])?;
+            tx.execute("INSERT INTO workflow_runs (run_id, workflow_name, entry_path, workspace_dir, initiator_actor_id,
+                        state, started_at_ms, updated_at_ms, finished_at_ms, expires_at_ms)
+                        VALUES (?1, 'test', '/project/main.ts', '/project', 'operator', 'completed', 1, 1, 1, 100)",
+                       [run.as_str()])?;
+            tx.execute("INSERT INTO participants (participant_id, kind, name, state, created_at_ms, updated_at_ms)
+                        VALUES (?1, 'system', 'Workflow', 'stopped', 1, 1)", [run.system_participant().as_str()])?;
+            tx.execute("INSERT INTO participants (participant_id, kind, name, state, ephemeral_for_run_id, created_at_ms, updated_at_ms)
+                        VALUES (?1, 'agent', 'Ephemeral', 'stopped', ?2, 1, 1)", [ephemeral.as_str(), run.as_str()])?;
+        }
+        let run_id = RunId::from_parts(0, [2; 10])?;
+        let active = run_id.system_participant();
+        let ordinary = ParticipantId::from_parts(0, [3; 10])?;
+        tx.execute("INSERT INTO workflow_runs (run_id, workflow_name, entry_path, workspace_dir, initiator_actor_id,
+                    state, runner_pid, started_at_ms, updated_at_ms, expires_at_ms)
+                    VALUES (?1, 'test', '/project/main.ts', '/project', 'operator', 'running', 100, 1, 1, 100)",
+                   [run_id.as_str()])?;
+        tx.execute("INSERT INTO participants (participant_id, kind, name, state, created_at_ms, updated_at_ms)
+                    VALUES (?1, 'system', 'Workflow', 'idle', 1, 1), (?2, 'agent', 'Persistent', 'stopped', 1, 1)",
+                   [active.as_str(), ordinary.as_str()])?;
+        tx.commit()?;
+
+        let snapshot = build_snapshot(&db, 1, Vec::new(), Vec::new(), |_| Ok(Vec::new()))?;
+        assert_eq!(
+            snapshot.participants,
+            ProjectedParticipants::from([(active.clone(), Some(1)), (ordinary, None)])
+        );
+        let frame = BridgeFrame::from_json(
+            snapshot
+                .frames
+                .first()
+                .ok_or("expected a roster frame")?
+                .as_bytes(),
+        )?;
+        let chunk = frame.decode_payload::<RosterSyncPayload>()?;
+        assert!(chunk.participants.iter().any(|row| row.participant_id == active && matches!(
+            &row.workflow,
+            Some(WorkflowParticipantWire::System { run_id: id, generation: 1, origin_fingerprint: None }) if id == &run_id
+        )));
+        Ok(())
+    }
 
     #[test]
     fn pack_roster_in_order_and_skip_oversized_receipt()

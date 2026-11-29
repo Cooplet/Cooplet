@@ -1,8 +1,8 @@
-use std::{collections::HashSet, io, sync::Arc};
+use std::{io, sync::Arc};
 
 use cooplet_protocol::{
     ApprovalWaitKind, EventEnvelope, EventKind, NodeEventPayload, NodeId, ParticipantId,
-    ParticipantState, ParticipantWire,
+    ParticipantState, ParticipantWire, WorkflowParticipantWire,
 };
 use cooplet_storage::{EventNotice, ReadPool, StorageError};
 use rusqlite::{Connection, ToSql};
@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::{error::Result, http::events::events_query_sql, storage::read_event};
 
-use super::roster::{MAX_PARTICIPANTS, bad_data, lookup_participant};
+use super::roster::{MAX_PARTICIPANTS, ProjectedParticipants, bad_data, lookup_participant};
 
 const PAGE_ROWS: usize = 32;
 const FORWARDED: &[EventKind] = &[
@@ -38,7 +38,7 @@ pub(super) async fn pump(
     mut notices: broadcast::Receiver<EventNotice>,
     mut uncertain_commit: watch::Receiver<()>,
     mut cursor: u64,
-    participants: HashSet<ParticipantId>,
+    participants: ProjectedParticipants,
     outbox: mpsc::Sender<Batch>,
 ) -> Result<()> {
     let kinds: Vec<_> = FORWARDED.iter().map(|kind| kind.as_str()).collect();
@@ -118,7 +118,7 @@ struct Page {
 }
 
 struct Projection {
-    participants: HashSet<ParticipantId>,
+    participants: ProjectedParticipants,
     last_approval: Option<LastApproval>,
 }
 
@@ -187,6 +187,14 @@ fn project(
         | EventKind::ParticipantAwaitingApproval
         | EventKind::ParticipantStopped => {
             let state = ParticipantChange::deserialize(&event.payload).map_err(bad_data)?;
+            let projected = projection.participants.get(&state.participant_id).copied();
+            if projected
+                .flatten()
+                .zip(state.generation)
+                .is_some_and(|(current, event)| event < current)
+            {
+                return Ok(None);
+            }
             let previous = projection.last_approval.take();
             let duplicate = event.kind == EventKind::ParticipantAwaitingApproval
                 && previous.as_ref().is_some_and(|previous| {
@@ -209,25 +217,52 @@ fn project(
                     fields: state.approval.clone(),
                 });
             }
-            let known = projection.participants.contains(&state.participant_id);
+            let known = projected.is_some();
+            if state.state == ParticipantState::Stopped
+                && let Some(generation) = state.generation
+            {
+                if projected != Some(Some(generation)) {
+                    return Ok(None);
+                }
+                projection.participants.remove(&state.participant_id);
+                return Ok(Some(NodeEventPayload::WorkflowParticipantRetired {
+                    participant_id: state.participant_id,
+                    generation,
+                }));
+            }
             // A new participant can have a durable starting row whose first
             // public transition is a failed open. Declare it before sending
             // state-only updates, even if the first state is already terminal.
             if !known
                 || event.kind == EventKind::ParticipantCreated
-                || state.reason.as_deref() == Some("resumed")
+                || matches!(
+                    state.reason.as_deref(),
+                    Some("resumed" | "workflow_started")
+                )
+                || state
+                    .generation
+                    .is_some_and(|generation| projected.flatten() != Some(generation))
             {
                 if !known && projection.participants.len() == MAX_PARTICIPANTS {
                     return Err(bad_data(io::Error::other(
                         "The bridge participant limit was reached",
                     )));
                 }
-                let mut participant = lookup_participant(conn, &state.participant_id)?
-                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                let Some(mut participant) = lookup_participant(conn, &state.participant_id)? else {
+                    if state.generation.is_some() {
+                        // Its retained row has already been collected since the event was written.
+                        return Ok(None);
+                    }
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                };
                 state.apply_to(&mut participant);
-                projection
-                    .participants
-                    .insert(participant.participant_id.clone());
+                projection.participants.insert(
+                    participant.participant_id.clone(),
+                    participant
+                        .workflow
+                        .as_ref()
+                        .map(WorkflowParticipantWire::generation),
+                );
                 return Ok(Some(NodeEventPayload::ParticipantDeclared { participant }));
             }
             Ok(Some(NodeEventPayload::ParticipantStateChanged {
@@ -279,6 +314,7 @@ struct ParticipantChange {
     state: ParticipantState,
     name: Option<String>,
     reason: Option<String>,
+    generation: Option<u64>,
     #[serde(flatten)]
     approval: ApprovalFields,
 }
@@ -290,6 +326,19 @@ impl ParticipantChange {
                 super::roster::participant_name(&declared.participant_id, declared.kind, name);
         }
         declared.state = self.state;
+        if let (Some(generation), Some(workflow)) = (self.generation, &mut declared.workflow) {
+            match workflow {
+                WorkflowParticipantWire::System {
+                    generation: declared_generation,
+                    ..
+                }
+                | WorkflowParticipantWire::Ephemeral {
+                    generation: declared_generation,
+                } => {
+                    *declared_generation = generation;
+                }
+            }
+        }
         declared.wait_kind = self.approval.wait_kind;
         declared.approval_id = self.approval.approval_id;
         declared.action_hint = self.approval.action_hint;
@@ -347,7 +396,7 @@ mod tests {
             db.subscribe(),
             db.subscribe_uncertain_commits(),
             cursor,
-            HashSet::new(),
+            ProjectedParticipants::new(),
             outbox,
         ));
         let wait = Duration::from_secs(5);
@@ -408,7 +457,7 @@ mod tests {
             )?;
         }
         let mut projection = Projection {
-            participants: HashSet::from([known_participant.clone()]),
+            participants: ProjectedParticipants::from([(known_participant.clone(), None)]),
             last_approval: None,
         };
         let event = |seq, actor: &ParticipantId, kind, state, name, reason| {

@@ -308,6 +308,7 @@ impl ClientAdapter for CodexAdapter {
             match live
                 .session
                 .request(Operation::Turn {
+                    purpose: request.purpose,
                     operation_key: request.operation_key,
                     rendered,
                     tool,

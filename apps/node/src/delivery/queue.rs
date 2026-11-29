@@ -1,7 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
 use cooplet_platform::AdmissionGuard;
-use cooplet_protocol::{AttachmentRef, DeliveryState, MessageId, ParticipantId, ParticipantState};
+use cooplet_protocol::{
+    AttachmentRef, DeliveryState, MessageId, OperationId, ParticipantId, ParticipantState,
+};
 use cooplet_storage::{EventNotice, WriteOutcome};
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -15,6 +17,7 @@ use crate::{
     clients::{SubmitOutcome, SubmitTurnRequest, apply_submit_outcome},
     error::{NodeError, Result},
     storage::QUEUE_EXPIRED_DETAIL,
+    workflows::agents::{RUN, expire_workflow_message},
 };
 
 const QUEUE_LIMIT: u8 = 64;
@@ -31,7 +34,7 @@ enum PreClaim {
 }
 
 impl DeliveryService {
-    pub(super) fn wake(self: &Arc<Self>, id: ParticipantId) {
+    pub(crate) fn wake(self: &Arc<Self>, id: ParticipantId) {
         if self.ensure_accepting().is_err() {
             return;
         }
@@ -61,7 +64,7 @@ impl DeliveryService {
         });
     }
 
-    async fn drain(&self, id: &ParticipantId) {
+    async fn drain(self: &Arc<Self>, id: &ParticipantId) {
         let initial_delay = Duration::from_millis(20);
         let mut delay = initial_delay;
         let mut closing = self.closing.subscribe();
@@ -83,7 +86,7 @@ impl DeliveryService {
         }
     }
 
-    async fn drain_one(&self, id: &ParticipantId) -> Result<bool> {
+    async fn drain_one(self: &Arc<Self>, id: &ParticipantId) -> Result<bool> {
         let Some(session) = self.agents.live_session(id) else {
             return Ok(false);
         };
@@ -93,6 +96,9 @@ impl DeliveryService {
         let Some(item) = self.oldest(id).await? else {
             return Ok(false);
         };
+        if item.workflow_operation.is_some() {
+            return self.dispatch_workflow_queue(id, session, item).await;
+        }
         let decoded_input = decode_queue_envelope(&item.envelope, &item.message_id);
         let Ok(mut slot) = session.try_submit(item.message_id.as_str()) else {
             return Ok(false);
@@ -148,6 +154,7 @@ impl DeliveryService {
                 if now < deadline && !admission.is_expired() && self.ensure_accepting().is_ok() =>
             {
                 slot.submit(SubmitTurnRequest {
+                    purpose: crate::clients::TurnPurpose::Delivery,
                     operation_key: message_id.to_string(),
                     message_id: Some(message_id.clone()),
                     input,
@@ -241,7 +248,11 @@ impl DeliveryService {
         }
     }
 
-    async fn persisted_idle(&self, participant: &ParticipantId, generation: u64) -> Result<bool> {
+    pub(super) async fn persisted_idle(
+        &self,
+        participant: &ParticipantId,
+        generation: u64,
+    ) -> Result<bool> {
         let participant = participant.clone();
         Ok(self
             .reads
@@ -260,17 +271,29 @@ impl DeliveryService {
         let participant = participant.clone();
         Ok(self.reads.read(move |conn| {
             Ok(conn.query_row(
-                "SELECT q.queue_id,q.message_id,q.deadline_at_ms,q.payload_envelope,q.attachments_json
-                 FROM intake_queue q
+                "SELECT q.queue_id,q.message_id,q.deadline_at_ms,q.payload_envelope,q.attachments_json,
+                        CASE WHEN o.kind = ?2 THEN o.operation_id END
+                 FROM intake_queue q JOIN messages m ON m.message_id = q.message_id
+                 LEFT JOIN operations o ON o.operation_id = m.operation_id
                  WHERE q.participant_id = ?1 AND q.state = 'queued'
+                   AND CASE
+                       WHEN o.kind IS NULL OR o.kind != ?2 THEN 1
+                       WHEN NOT json_valid(q.payload_envelope) THEN 1
+                       ELSE EXISTS (
+                           SELECT 1 FROM workflow_runs r JOIN participant_credentials c ON c.workflow_run_id = r.run_id
+                           WHERE r.run_id = o.actor_id AND r.state = 'running'
+                             AND c.token_id = json_extract(q.payload_envelope, '$.token_id') AND c.revoked_at_ms IS NULL
+                       )
+                   END
                  ORDER BY q.queue_id LIMIT 1",
-                [participant.as_str()],
+                params![participant.as_str(), RUN],
                 |row| Ok(QueueItem {
                     queue_id: row.get(0)?,
                     message_id: row.get::<_, String>(1)?.parse().map_err(sql_error)?,
                     deadline: row.get(2)?,
                     envelope: row.get(3)?,
                     attachments: serde_json::from_str(&row.get::<_, String>(4)?).map_err(sql_error)?,
+                    workflow_operation: row.get::<_, Option<String>>(5)?.map(|id| id.parse().map_err(sql_error)).transpose()?,
                 }),
             ).optional()?)
         }).await?)
@@ -490,12 +513,13 @@ struct QueueMeta {
     deadline: i64,
 }
 
-struct QueueItem {
-    queue_id: i64,
-    message_id: MessageId,
-    deadline: i64,
-    envelope: String,
-    attachments: Vec<AttachmentRef>,
+pub(super) struct QueueItem {
+    pub(super) queue_id: i64,
+    pub(super) message_id: MessageId,
+    pub(super) deadline: i64,
+    pub(super) envelope: String,
+    pub(super) attachments: Vec<AttachmentRef>,
+    pub(super) workflow_operation: Option<OperationId>,
 }
 
 enum Claim {
@@ -504,7 +528,7 @@ enum Claim {
     Unavailable,
 }
 
-fn still_live(
+pub(super) fn still_live(
     tx: &Transaction<'_>,
     attachments: &[AttachmentRef],
     now: i64,
@@ -580,6 +604,10 @@ pub(super) fn expire_for_recipient(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in expired {
+        if let Some(notice) = expire_workflow_message(tx, now, &id)? {
+            events.push(notice);
+            continue;
+        }
         events.push(update_delivery(
             tx,
             now,

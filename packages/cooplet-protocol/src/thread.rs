@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub const MAX_THREAD_INITIAL_MEMBERS: usize = 64;
+pub const MAX_THREAD_POST_ATTACHMENTS: usize = 64;
 
 crate::wire::wire_string_enum! {
     pub enum ThreadStatus {
@@ -68,6 +69,16 @@ crate::wire::wire_object! {
         pub creator_handle: Option<String>,
         #[serde(default)]
         pub members: Vec<ThreadMemberJoinRequest>,
+    }
+}
+
+crate::wire::wire_object! {
+    #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum WorkflowThreadOwner {
+        Launch {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            local_member_key: Option<String>,
+        },
     }
 }
 

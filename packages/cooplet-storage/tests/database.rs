@@ -271,7 +271,61 @@ fn event(seq: u64) -> EventNotice {
     EventNotice {
         seq,
         kind: EventKind::NodeStatus,
+        aggregate_id: "fixture".into(),
     }
+}
+
+#[tokio::test]
+async fn lost_commit_ack_returns_the_value_only_for_a_durable_witness() -> TestResult {
+    let scratch = Scratch::new()?;
+    let engine =
+        StorageEngine::open(StorageConfig::new(scratch.0.join("node.sqlite3")), &[BASE]).await?;
+    let mut events = engine.db().subscribe();
+    let mut uncertain = engine.db().subscribe_uncertain_commits();
+    for (seq, end, query, proven) in [
+        (1_u32, "COMMIT", "SELECT 1 FROM outbox WHERE seq = ?1", true),
+        (2, "ROLLBACK", "SELECT 1 FROM outbox WHERE seq = ?1", false),
+        (3, "COMMIT", "SELECT 1 FROM missing WHERE seq = ?1", false),
+        (
+            4,
+            "ROLLBACK",
+            "INSERT INTO outbox VALUES (?1) RETURNING seq",
+            false,
+        ),
+    ] {
+        let result = engine
+            .db()
+            .write_sqlite(move |tx| {
+                tx.execute("INSERT INTO outbox VALUES (?1)", [seq])?;
+                // The actor's following COMMIT fails in both cases. Only one
+                // transaction made the row durable.
+                tx.execute_batch(end)?;
+                Ok(WriteOutcome::with_events(seq, vec![event(u64::from(seq))])
+                    .with_commit_witness(query, [i64::from(seq).into()]))
+            })
+            .await;
+        if proven {
+            assert_eq!(result?, seq);
+            assert_eq!(events.try_recv()?, event(u64::from(seq)));
+            assert!(!uncertain.has_changed()?);
+        } else {
+            assert!(matches!(result, Err(StorageError::CommitFailed(_))));
+            assert!(events.try_recv().is_err());
+            assert!(uncertain.has_changed()?);
+            uncertain.borrow_and_update();
+        }
+    }
+    let rows = engine
+        .reads()
+        .read(|conn| {
+            Ok(conn.query_row("SELECT count(*) FROM outbox", [], |row| {
+                row.get::<_, u32>(0)
+            })?)
+        })
+        .await?;
+    assert_eq!(rows, 2);
+    engine.shutdown().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -322,6 +376,7 @@ async fn accepted_write_survives_cancellation_and_broadcast_waits_for_commit() -
         EventNotice {
             seq: 1,
             kind: EventKind::NodeStatus,
+            aggregate_id: "fixture".into(),
         }
     );
     let rows = engine

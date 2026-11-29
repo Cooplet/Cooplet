@@ -2,7 +2,10 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
 
-use crate::clients::{AdapterEventKind, ParticipantRuntimeState, SubmitOutcome, TurnFinishStatus};
+use crate::clients::{
+    AdapterEventKind, BoundedTurnText, ParticipantRuntimeState, SubmitOutcome, TurnFinishStatus,
+    TurnPurpose,
+};
 
 use super::rpc::{Reply, State};
 
@@ -110,6 +113,7 @@ pub(super) struct Turn {
     pub(super) awaiting_state_check: bool,
     pub(super) cancel: Option<oneshot::Sender<TurnFinishStatus>>,
     operation_key: String,
+    purpose: TurnPurpose,
     input: [u8; 32],
     run: NativeRun,
     verify_continuation_input: bool,
@@ -132,7 +136,12 @@ pub(super) struct TurnResult {
 }
 
 impl Turn {
-    pub(super) fn new(id: String, operation_key: String, message: &str) -> Self {
+    pub(super) fn new(
+        id: String,
+        operation_key: String,
+        purpose: TurnPurpose,
+        message: &str,
+    ) -> Self {
         Self {
             id,
             wrote: false,
@@ -140,6 +149,7 @@ impl Turn {
             awaiting_state_check: false,
             cancel: None,
             operation_key,
+            purpose,
             input: Sha256::digest(message.as_bytes()).into(),
             run: NativeRun::Waiting,
             verify_continuation_input: false,
@@ -175,7 +185,10 @@ impl Turn {
                 if self.run == NativeRun::Managed && frame["message"]["role"] == "assistant" =>
             {
                 self.verify_continuation_input = false;
-                self.assistant = Some(final_assistant(&frame["message"]));
+                self.assistant = Some(final_assistant(
+                    &frame["message"],
+                    self.purpose == TurnPurpose::Workflow,
+                ));
             }
             "compaction_end" if frame["reason"] == "manual" => {
                 self.saw_manual_compaction_end = true;
@@ -408,22 +421,34 @@ fn failed() -> TurnResult {
     }
 }
 
-fn final_assistant(message: &Value) -> TurnResult {
+fn final_assistant(message: &Value, workflow: bool) -> TurnResult {
     let status = match message["stopReason"].as_str() {
         Some("stop" | "length") => TurnFinishStatus::Completed,
         Some("aborted") => TurnFinishStatus::Cancelled,
         _ => TurnFinishStatus::Failed,
     };
-    let text = if status == TurnFinishStatus::Completed {
-        message["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|block| block["type"] == "text")
-            .filter_map(|block| block["text"].as_str())
-            .collect()
-    } else {
-        String::new()
-    };
+    if status != TurnFinishStatus::Completed {
+        return TurnResult {
+            status,
+            text: String::new(),
+        };
+    }
+    let blocks = message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str());
+    if !workflow {
+        return TurnResult {
+            status,
+            text: blocks.collect(),
+        };
+    }
+    let mut text = BoundedTurnText::default();
+    for block in blocks {
+        text.push(block);
+    }
+    let (status, text) = text.finish(status);
     TurnResult { status, text }
 }

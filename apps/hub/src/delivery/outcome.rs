@@ -91,9 +91,17 @@ pub(super) fn classify(
             message_success(request, DeliveryState::Queued)
         }
         CommandOutcome::Succeeded if !addresses_message => {
-            if let Some(resource_id) = response.resource_id.as_deref()
-                && !valid_resource_id(request.kind, resource_id)
-            {
+            let resource_valid = match request.kind {
+                Kind::RunWorkflow => {
+                    response.resource_id.as_deref()
+                        == Some(RunId::from_operation(request.id).as_str())
+                }
+                kind => response
+                    .resource_id
+                    .as_deref()
+                    .is_none_or(|value| valid_resource_id(kind, value)),
+            };
+            if !resource_valid {
                 tracing::warn!(
                     operation_id = %request.id,
                     kind = request.kind.as_str(),
@@ -197,7 +205,6 @@ fn valid_resource_id(kind: Kind, value: &str) -> bool {
     }
     match kind {
         Kind::CreateAgent => ParticipantId::parse(value).is_ok(),
-        Kind::RunWorkflow => RunId::parse(value).is_ok(),
         _ => true,
     }
 }

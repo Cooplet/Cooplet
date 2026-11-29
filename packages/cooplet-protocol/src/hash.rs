@@ -27,6 +27,28 @@ pub fn canonical_sha256<T: Serialize + ?Sized>(value: &T) -> Result<String, Prot
     Ok(format!("{:x}", writer.0.finalize()))
 }
 
+/// Idempotency digest for an upload whose body is identified by its byte digest.
+pub fn blob_upload_request_sha256(
+    name: &str,
+    mime_type: &str,
+    size_bytes: u64,
+    sha256: &str,
+) -> Result<String, ProtocolError> {
+    #[derive(Serialize)]
+    struct Request<'a> {
+        name: &'a str,
+        mime_type: &'a str,
+        size_bytes: u64,
+        sha256: &'a str,
+    }
+    canonical_sha256(&Request {
+        name,
+        mime_type,
+        size_bytes,
+        sha256,
+    })
+}
+
 struct Sha256Writer(Sha256);
 
 impl io::Write for Sha256Writer {

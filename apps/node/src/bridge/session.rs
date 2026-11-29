@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     future::{Future, poll_fn, ready},
     path::Path,
     pin::Pin,
@@ -13,8 +13,9 @@ use cooplet_platform::{AdmissionGuard, MonoClock, MonoInstant};
 use cooplet_protocol::{
     BRIDGE_ERROR_HEADER, BRIDGE_SUBPROTOCOL, BridgeFrame, BridgePayload, CommandOutcome,
     CommandReqPayload, CommandResPayload, ErrorCode, FrameKind, HelloAckPayload,
-    MAX_WS_FRAME_BYTES, OperationId, ParticipantId, ProblemDetails, ROSTER_TIMEOUT,
-    RosterReadyPayload, ThreadAckPayload, ThreadDeliverPayload, ThreadDeliveryOutcome, ThreadId,
+    MAX_WS_FRAME_BYTES, NodeEventPayload, OperationId, ParticipantId, ProblemDetails,
+    ProtocolError, ROSTER_TIMEOUT, RosterReadyPayload, ThreadAckPayload, ThreadDeliverPayload,
+    ThreadDeliveryOutcome, ThreadId, WorkflowAnswerHintPayload,
 };
 use futures_util::{
     Sink, SinkExt, StreamExt,
@@ -218,6 +219,7 @@ impl Attempt<'_> {
         self.bridge
             .session
             .send_replace(Some(ReverseHandle::new(epoch, outbox.clone())));
+        self.bridge.workflow_connection.send_replace(Some(epoch));
 
         let (event_tx, event_rx) = mpsc::channel(1);
         let reads = self.state.reads.clone();
@@ -274,7 +276,7 @@ impl Attempt<'_> {
         hello: HelloAckPayload,
         deadline: MonoInstant,
         stop: &watch::Receiver<bool>,
-    ) -> SessionResult<(u64, HashSet<ParticipantId>)> {
+    ) -> SessionResult<(u64, roster::ProjectedParticipants)> {
         let capture = roster::capture(&self.state.reads, self.workspace, self.hub, epoch, hello);
         let roster = tokio::select! {
             roster = capture => roster.map_err(|error| {
@@ -390,7 +392,7 @@ impl Attempt<'_> {
             }
             () = ready(()), if can_write_app && online.immediate_replies.is_empty() && !online.events.pending.is_empty() => {
                 if let Some(event) = online.events.pending.pop_front() {
-                    io.start_payload(online.epoch, &event)?;
+                    io.start_write(WriteOp::Send(encode_event(online.epoch, event)?));
                 }
             }
             () = ready(()), if can_write_app && online.immediate_replies.is_empty() && can_send_request => {
@@ -431,6 +433,10 @@ impl Attempt<'_> {
             FrameKind::NodeResponse => online
                 .requests
                 .respond(decode(&frame)?, &*self.bridge.clock),
+            FrameKind::WorkflowAnswerHint => {
+                let hint: WorkflowAnswerHintPayload = decode(&frame)?;
+                let _ = self.bridge.workflow_answers.send(hint.question_id);
+            }
             _ => return Err(Exit::Protocol),
         }
         Ok(())
@@ -1023,6 +1029,25 @@ async fn poll_active_write(
 
 fn encode_payload(epoch: u64, payload: &impl BridgePayload) -> SessionResult<Message> {
     let bytes = BridgeFrame::encode_json(epoch, payload).map_err(|_| Exit::Protocol)?;
+    text_message(bytes)
+}
+
+fn encode_event(epoch: u64, mut event: NodeEventPayload) -> SessionResult<Message> {
+    match BridgeFrame::encode_json(epoch, &event) {
+        Ok(bytes) => text_message(bytes),
+        Err(ProtocolError::BridgeFrameTooLarge { .. }) => {
+            let NodeEventPayload::WorkflowRunFinished { result, error, .. } = &mut event else {
+                return Err(Exit::Protocol);
+            };
+            *result = None;
+            *error = None;
+            encode_payload(epoch, &event)
+        }
+        Err(_) => Err(Exit::Protocol),
+    }
+}
+
+fn text_message(bytes: Vec<u8>) -> SessionResult<Message> {
     let text = String::from_utf8(bytes).map_err(|_| Exit::Protocol)?;
     Ok(Message::Text(text.into()))
 }
@@ -1534,6 +1559,34 @@ mod tests {
             let exit = ws_error(WsError::Http(Box::new(response)));
             assert_eq!(exit.terminal_code(), matches.then_some(code));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_workflow_result_keeps_its_terminal_notification()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let run_id = cooplet_protocol::RunId::generate()?;
+        let event = NodeEventPayload::WorkflowRunFinished {
+            run_id: run_id.clone(),
+            workflow_name: "report".into(),
+            state: cooplet_protocol::WorkflowRunState::Completed,
+            result: Some(serde_json::Value::String("x".repeat(MAX_WS_FRAME_BYTES))),
+            error: None,
+        };
+        assert!(matches!(
+            BridgeFrame::encode_json(7, &event),
+            Err(ProtocolError::BridgeFrameTooLarge { .. })
+        ));
+        let encoded = encode_event(7, event)
+            .map_err(|exit| exit.reason())?
+            .into_text()?;
+        let frame = BridgeFrame::from_json(encoded.as_bytes())?;
+        assert_eq!(frame.epoch, 7);
+        assert!(
+            matches!(frame.decode_payload::<NodeEventPayload>()?, NodeEventPayload::WorkflowRunFinished {
+            run_id: observed, state: cooplet_protocol::WorkflowRunState::Completed, result: None, error: None, ..
+        } if observed == run_id)
+        );
         Ok(())
     }
 

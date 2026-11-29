@@ -17,6 +17,7 @@ use crate::{
     error::{NodeError, Result},
     http::NodeState,
     operations::{ADMISSION_EXPIRED, DelegatedOperation, admission_expired, bound_problem},
+    workflows::lifecycle::{RunReceipt, RunRequest},
 };
 
 #[cfg(test)]
@@ -175,8 +176,29 @@ async fn dispatch(
             let view = state.agents.inspect_delegated(participant_id).await?;
             succeeded(delegated.id, None, &view)
         }
-        BridgeCommand::RunWorkflow { .. } | BridgeCommand::CancelWorkflow { .. } => {
-            Ok(response(delegated.id, CommandOutcome::Unavailable))
+        BridgeCommand::RunWorkflow {
+            workflow_name,
+            workspace_dir,
+            params,
+            origin,
+        } => {
+            let receipt = state
+                .workflows
+                .start_delegated(
+                    &delegated,
+                    RunRequest {
+                        workflow_name,
+                        workspace_dir: workspace_dir.into(),
+                        params,
+                    },
+                    *origin,
+                )
+                .await?;
+            workflow_response(delegated.id, receipt)
+        }
+        BridgeCommand::CancelWorkflow { run_id } => {
+            let receipt = state.workflows.cancel_delegated(&delegated, run_id).await?;
+            workflow_response(delegated.id, receipt)
         }
     }
 }
@@ -225,6 +247,10 @@ fn create_response(created: AgentResponse) -> Result<CommandResPayload> {
             client_kind: created.client_kind,
         },
     )
+}
+
+fn workflow_response(id: OperationId, receipt: RunReceipt) -> Result<CommandResPayload> {
+    succeeded(id, Some(receipt.run_id.to_string()), &receipt)
 }
 
 fn message_response(receipt: SendMessageResponse) -> CommandResPayload {
@@ -281,7 +307,8 @@ pub(in crate::bridge) fn receipts(
     let mut statement = conn.prepare_cached(
         "SELECT kind, state, result_json, error_json FROM operations
          WHERE operation_id = ?1 AND operation_key = ?1 AND bridge_origin = ?2
-           AND expires_at_ms > ?3 AND state IN ('failed','succeeded')",
+           AND (expires_at_ms > ?3 OR EXISTS (SELECT 1 FROM workflow_runs WHERE operation_id = ?1))
+           AND state IN ('failed','succeeded')",
     )?;
     let mut receipts = Vec::new();
     for id in pending {
@@ -302,7 +329,9 @@ pub(in crate::bridge) fn receipts(
             "failed" => error
                 .and_then(|value| serde_json::from_str::<ProblemDetails>(&value).ok())
                 .map(|problem| failure_response(id.clone(), NodeError(Box::new(problem)))),
-            "succeeded" => result.and_then(|serialized| success_receipt(&kind, &serialized).ok()),
+            "succeeded" => {
+                result.and_then(|serialized| success_receipt(id, &kind, &serialized).ok())
+            }
             _ => None,
         };
         if let Some(receipt) = receipt
@@ -316,7 +345,7 @@ pub(in crate::bridge) fn receipts(
     Ok(receipts)
 }
 
-fn success_receipt(kind: &str, json: &str) -> Result<CommandResPayload> {
+fn success_receipt(id: &OperationId, kind: &str, json: &str) -> Result<CommandResPayload> {
     let invalid = || NodeError::internal("Unexpected delegated operation kind");
     match kind {
         "message.send" => {
@@ -346,6 +375,10 @@ fn success_receipt(kind: &str, json: &str) -> Result<CommandResPayload> {
                 Some(approval.participant_id.to_string()),
                 &approval,
             )
+        }
+        "workflow.start" | "workflow.cancel" => {
+            let receipt = serde_json::from_str::<RunReceipt>(json).map_err(NodeError::internal)?;
+            workflow_response(id.clone(), receipt)
         }
         _ => Err(invalid()),
     }

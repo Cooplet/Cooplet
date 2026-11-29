@@ -168,6 +168,7 @@ pub(crate) fn record(
     Ok(EventNotice {
         seq: event.seq,
         kind: event.kind,
+        aggregate_id: event.aggregate_id.into(),
     })
 }
 

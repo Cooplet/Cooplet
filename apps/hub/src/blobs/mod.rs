@@ -23,7 +23,7 @@ use crate::{
     },
 };
 
-pub(crate) use upload::upload;
+pub(crate) use upload::{upload, workflow_upload_receipt};
 
 const ATTACHED_TTL_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 const BLOB_PUT: &str = "blob.put";

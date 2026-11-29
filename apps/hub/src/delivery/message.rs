@@ -250,6 +250,7 @@ fn message_target(
         .cloned();
     Target {
         notify,
+        workflow_answer_node: None,
         attachment_node,
         attachment_peer,
         required_nodes,
@@ -309,7 +310,8 @@ fn answer_target(
         parent.view.target_node_id.as_ref(),
         &parent.view.target_participant_id,
     );
-    if !addressed_to_caller && !caller.is_admin() {
+    let workflow_question = super::workflow_questions::is_workflow_question(db, parent_id)?;
+    if !(addressed_to_caller || !workflow_question && caller.is_admin()) {
         return Err(HubError::new(
             ErrorCode::Forbidden,
             "This caller cannot answer the question.",
@@ -345,16 +347,22 @@ fn answer_target(
         .validate_against(question)
         .map_err(|error| HubError::invalid(error.to_string()))?;
     let notify = match &parent.view.sender_node_id {
+        _ if workflow_question => None,
         Some(node_id) if active_node(db, node_id)? => Some(node_id.clone()),
         _ => None,
     };
-    let target = message_target(
+    let mut target = message_target(
         caller,
         request,
         Some(&parent),
         notify,
         now.saturating_add(MESSAGE_TTL_MS).min(parent.expires_at_ms),
     );
+    if workflow_question {
+        target
+            .workflow_answer_node
+            .clone_from(&parent.view.sender_node_id);
+    }
     target.validate_attachments(db, caller, request, now)?;
     Ok(target)
 }

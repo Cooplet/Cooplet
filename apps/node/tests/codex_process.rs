@@ -23,8 +23,17 @@ use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 #[path = "common/codex_backend.rs"]
 mod codex_backend;
 
+#[allow(
+    dead_code,
+    reason = "The feature test uses the Hub without its blob observer"
+)]
+#[path = "common/bridge_hub.rs"]
+mod bridge_hub;
+
 #[path = "common/doctor.rs"]
 mod doctor;
+#[path = "workflows/codex.rs"]
+mod workflows;
 use doctor::adapter_report;
 
 type Test<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -155,8 +164,13 @@ struct Daemon(Child);
 impl Drop for Daemon {
     fn drop(&mut self) {
         if matches!(self.0.try_wait(), Ok(None)) {
-            let _ = Command::new("kill")
-                .args(["-TERM", &self.0.id().to_string()])
+            let _ = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "kill -s TERM -- \"$1\"",
+                    "kill",
+                    &self.0.id().to_string(),
+                ])
                 .status();
             for _ in 0..50 {
                 if !matches!(self.0.try_wait(), Ok(None)) {
@@ -593,8 +607,12 @@ async fn app_server_fixture() -> Test {
     let (stream, _) = listener.accept().await?;
     let mut ws = accept_async(stream).await?;
     let cwd = env::current_dir()?;
+    let feature_thread =
+        (mode == "workflow-feature").then(|| format!("{THREAD}-{}", std::process::id()));
+    let native_thread = feature_thread.as_deref().unwrap_or(THREAD);
     let mut saved = false;
     let mut overload_interrupt = mode == "cancel-overloaded";
+    let mut turn_count = 0;
     while let Some(frame) = ws.next().await {
         let frame = frame?;
         if frame.is_close() {
@@ -634,7 +652,11 @@ async fn app_server_fixture() -> Test {
                     &json!({"method":req["method"], "params":req["params"],
                     "mcpArgs":args, "socket":socket, "pid":std::process::id()}),
                 )?;
-                thread(&cwd, saved)
+                if mode == "workflow-hold-open" {
+                    fs::write(cwd.join("opening-agent"), std::process::id().to_string())?;
+                    continue;
+                }
+                thread(&cwd, saved, native_thread)
             }
             Some("mcpServerStatus/list") if mode == "mcp-not-ready" => {
                 json!({"data":[{"name":"cooplet","runtimeStatus":"failed","tools":{},"toolsError":"private-fixture-marker"}]})
@@ -643,11 +665,11 @@ async fn app_server_fixture() -> Test {
                 json!({"data":[{"name":"cooplet","tools":{"whoami":{}}}]})
             }
             Some("thread/read") if mode == "external-idle" => {
-                send(&mut ws, json!({"method":"turn/started","params":{"threadId":THREAD,"turn":{"id":"tui-turn"}}})).await?;
-                send(&mut ws, json!({"method":"thread/status/changed","params":{"threadId":THREAD,"status":{"type":"idle"}}})).await?;
+                send(&mut ws, json!({"method":"turn/started","params":{"threadId":native_thread,"turn":{"id":"tui-turn"}}})).await?;
+                send(&mut ws, json!({"method":"thread/status/changed","params":{"threadId":native_thread,"status":{"type":"idle"}}})).await?;
                 send(
                     &mut ws,
-                    json!({"id":req["id"],"result":thread(&cwd, saved)}),
+                    json!({"id":req["id"],"result":thread(&cwd, saved, native_thread)}),
                 )
                 .await?;
                 timeout(WAIT, async {
@@ -658,29 +680,116 @@ async fn app_server_fixture() -> Test {
                 .await?;
                 send(
                     &mut ws,
-                    json!({"method":"turn/completed","params":{"threadId":THREAD,
+                    json!({"method":"turn/completed","params":{"threadId":native_thread,
                     "turn":{"id":"tui-turn","status":"completed","items":[]}}}),
                 )
                 .await?;
                 continue;
             }
-            Some("thread/read") => thread(&cwd, saved),
+            Some("thread/read") => thread(&cwd, saved, native_thread),
             Some("turn/start") => {
                 let whoami = mcp_whoami(&mcp, &args)?;
                 record(&root, &json!({"whoami":whoami}))?;
                 record(&root, &req)?;
+                let hold_first_resumed = mode == "workflow-queue" && turn_count == 0 && saved;
                 saved = true;
                 fs::write(cwd.join("fixture-rollout"), "saved fixture")?;
-                send(
-                    &mut ws,
-                    json!({"id":req["id"],"result":{"turn":{"id":"t"}}}),
-                )
-                .await?;
-                if mode == "cancel-overloaded" {
+                turn_count += 1;
+                if matches!(mode.as_str(), "workflow-native-busy" | "workflow-held-busy")
+                    && turn_count == 1
+                {
+                    if mode == "workflow-held-busy" {
+                        fs::write(cwd.join("refusal-ready"), b"ready")?;
+                        wait_for_fixture_release(&cwd, "release-refusal").await?;
+                    }
+                    send(&mut ws, json!({"id":req["id"], "error":{
+                        "code":-32603,"message":"failed to submit turn input: ActiveTurnOutputSchemaMismatch",
+                    }})).await?;
+                    send(
+                        &mut ws,
+                        json!({"method":"turn/started","params":{"threadId":native_thread,
+                        "turn":{"id":"prior-native-turn"}}}),
+                    )
+                    .await?;
+                    fs::write(cwd.join("native-busy"), b"busy")?;
+                    wait_for_fixture_release(&cwd, "release-native-busy").await?;
+                    send(
+                        &mut ws,
+                        json!({"method":"turn/completed","params":{"threadId":native_thread,
+                        "turn":{"id":"prior-native-turn","status":"completed","items":[]}}}),
+                    )
+                    .await?;
                     continue;
                 }
-                send(&mut ws, json!({"method":"turn/completed","params":{"threadId":THREAD,
-                    "turn":{"id":"t","status":"completed","items":[{"type":"agentMessage","phase":"final_answer","text":"Hello"}]}}})).await?;
+                if matches!(
+                    mode.as_str(),
+                    "workflow-held-result" | "workflow-crash-held-result"
+                ) {
+                    fs::write(cwd.join("native-result-pending"), b"ready")?;
+                    wait_for_fixture_release(&cwd, "release-native-result").await?;
+                    send(
+                        &mut ws,
+                        json!({"method":"turn/started","params":{
+                            "threadId":native_thread, "turn":{"id":"t"}
+                        }}),
+                    )
+                    .await?;
+                }
+                let turn_id = if matches!(mode.as_str(), "workflow" | "workflow-queue") {
+                    format!("workflow-turn-{turn_count}")
+                } else {
+                    "t".to_owned()
+                };
+                send(
+                    &mut ws,
+                    json!({"id":req["id"],"result":{"turn":{"id":turn_id}}}),
+                )
+                .await?;
+                if matches!(mode.as_str(), "cancel-overloaded" | "workflow-hold") {
+                    continue;
+                }
+                if hold_first_resumed {
+                    timeout(WAIT, async {
+                        while !root.join("release-queued-turn").exists() {
+                            sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await?;
+                }
+                if mode == "workflow-native-cleanup-fault" {
+                    fs::write(cwd.join("native-result-pending"), b"pending")?;
+                    wait_for_fixture_release(&cwd, "release-native-result").await?;
+                }
+                let text = if mode == "workflow-native-96-kib" {
+                    "x".repeat(96 * 1024)
+                } else if mode == "workflow-native-under-limit" {
+                    "x".repeat(1_200_000)
+                } else if mode == "workflow-native-over-limit" {
+                    "x".repeat(3_200_000)
+                } else if mode == "workflow-native-escaped-over-limit" {
+                    "\"".repeat(1_700_000)
+                } else if mode == "workflow-feature" {
+                    workflows::feature_turn(&root, &cwd, &req).await?
+                } else if mode == "workflow" {
+                    json!({"answer":42,"payload":"x".repeat(300 * 1024)}).to_string()
+                } else if mode == "workflow-queue" {
+                    r#"{"answer":42}"#.to_owned()
+                } else {
+                    "Hello".to_owned()
+                };
+                send(&mut ws, json!({"method":"turn/completed","params":{"threadId":native_thread,
+                    "turn":{"id":turn_id,"status":"completed","items":[{"type":"agentMessage","phase":"final_answer","text":text}]}}})).await?;
+                if mode == "workflow-crash-held-result" {
+                    // A round trip on this socket proves the adapter consumed the
+                    // preceding terminal frame while the SQLite writer is held.
+                    ws.send(Message::Ping(b"terminal".as_slice().into()))
+                        .await?;
+                    let pong = timeout(WAIT, ws.next())
+                        .await?
+                        .ok_or("missing terminal pong")??;
+                    assert!(matches!(pong, Message::Pong(_)));
+                    fs::write(cwd.join("terminal-received"), b"ready")?;
+                }
                 continue;
             }
             Some("turn/interrupt") if mode == "cancel-overloaded" => {
@@ -697,7 +806,7 @@ async fn app_server_fixture() -> Test {
                     send(&mut ws, json!({"id":req["id"],"result":{}})).await?;
                     send(
                         &mut ws,
-                        json!({"method":"turn/completed","params":{"threadId":THREAD,
+                        json!({"method":"turn/completed","params":{"threadId":native_thread,
                         "turn":{"id":"t","status":"interrupted","items":[]}}}),
                     )
                     .await?;
@@ -711,9 +820,20 @@ async fn app_server_fixture() -> Test {
     Ok(())
 }
 
-fn thread(cwd: &Path, saved: bool) -> Value {
+async fn wait_for_fixture_release(dir: &Path, name: &str) -> Test {
+    timeout(WAIT, async {
+        let path = dir.join(name);
+        while !path.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+fn thread(cwd: &Path, saved: bool, native_thread: &str) -> Value {
     json!({"cwd":cwd,"modelProvider":"fixture",
-        "thread":{"id":THREAD,"cwd":cwd,"modelProvider":"fixture","status":{"type":"idle"},"path":saved.then(|| cwd.join("fixture-rollout"))}})
+        "thread":{"id":native_thread,"cwd":cwd,"modelProvider":"fixture","status":{"type":"idle"},"path":saved.then(|| cwd.join("fixture-rollout"))}})
 }
 
 async fn send(ws: &mut WebSocketStream<UnixStream>, packet: Value) -> Test {
@@ -725,7 +845,7 @@ fn record(root: &Path, value: &Value) -> Test {
         .create(true)
         .append(true)
         .open(root.join("record.jsonl"))?;
-    Ok(writeln!(file, "{value}")?)
+    Ok(file.write_all(format!("{value}\n").as_bytes())?)
 }
 
 fn mcp_whoami(program: &str, args: &[String]) -> Test<Value> {

@@ -5,7 +5,10 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
     time::Duration,
 };
 
@@ -14,16 +17,18 @@ use cooplet_protocol::{HubId, InfoResponse, NodeId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader, copy_bidirectional},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader, copy, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::JoinSet,
     time::timeout,
 };
 
-use crate::test_node::TestResult;
-
 const WAIT: Duration = Duration::from_secs(15);
+const FENCE_ACK: u8 = 1;
+const ACK_CLAIMED: u8 = 2;
+const ACK_DROPPED: u8 = 3;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct BridgeHub {
     process: Process,
@@ -130,11 +135,35 @@ impl BridgeHub {
 
     /// Count blob requests at the real Hub's HTTP boundary, including cache misses.
     pub async fn observe_blob_requests(&mut self) -> TestResult<BlobRequests> {
+        self.proxy_blob_requests(false, None).await
+    }
+
+    pub async fn lose_first_blob_upload_ack(&mut self) -> TestResult<BlobRequests> {
+        self.proxy_blob_requests(true, None).await
+    }
+
+    pub async fn pause_first_blob_upload(&mut self) -> TestResult<(BlobRequests, PausedUpload)> {
+        let (arrived, paused) = oneshot::channel();
+        let (resume, released) = oneshot::channel();
+        let requests = self
+            .proxy_blob_requests(false, Some(UploadBarrier { arrived, released }))
+            .await?;
+        Ok((requests, PausedUpload { paused, resume }))
+    }
+
+    async fn proxy_blob_requests(
+        &mut self,
+        drop_ack: bool,
+        barrier: Option<UploadBarrier>,
+    ) -> TestResult<BlobRequests> {
         let upstream: SocketAddr = self.origin.trim_start_matches("http://").parse()?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         self.origin = format!("http://{}", listener.local_addr()?);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let observed = requests.clone();
+        let ack = Arc::new(AtomicU8::new(if drop_ack { FENCE_ACK } else { 0 }));
+        let proxy_ack = ack.clone();
+        let barrier = Arc::new(Mutex::new(barrier));
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
             let mut connections = JoinSet::new();
@@ -142,7 +171,9 @@ impl BridgeHub {
                 tokio::select! {
                     accepted = listener.accept() => {
                         let Ok((peer, _)) = accepted else { break };
-                        connections.spawn(observe_connection(peer, upstream, observed.clone()));
+                        connections.spawn(observe_connection(
+                            peer, upstream, observed.clone(), proxy_ack.clone(), barrier.clone(),
+                        ));
                     }
                     _ = connections.join_next(), if !connections.is_empty() => {}
                 }
@@ -150,6 +181,7 @@ impl BridgeHub {
         });
         Ok(BlobRequests {
             requests,
+            ack,
             _tasks: tasks,
         })
     }
@@ -178,8 +210,32 @@ impl BridgeHub {
     }
 }
 
+struct UploadBarrier {
+    arrived: oneshot::Sender<()>,
+    released: oneshot::Receiver<()>,
+}
+
+pub struct PausedUpload {
+    paused: oneshot::Receiver<()>,
+    resume: oneshot::Sender<()>,
+}
+
+impl PausedUpload {
+    pub async fn wait(&mut self) -> TestResult {
+        timeout(WAIT, &mut self.paused).await??;
+        Ok(())
+    }
+
+    pub fn release(self) -> TestResult {
+        self.resume
+            .send(())
+            .map_err(|_| "Blob upload stopped before release".into())
+    }
+}
+
 pub struct BlobRequests {
     requests: Arc<Mutex<Vec<String>>>,
+    ack: Arc<AtomicU8>,
     _tasks: JoinSet<()>,
 }
 
@@ -190,12 +246,18 @@ impl BlobRequests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+
+    pub fn first_upload_ack_dropped(&self) -> bool {
+        self.ack.load(Ordering::Acquire) == ACK_DROPPED
+    }
 }
 
 async fn observe_connection(
     peer: TcpStream,
     upstream: SocketAddr,
     observed: Arc<Mutex<Vec<String>>>,
+    ack: Arc<AtomicU8>,
+    barrier: Arc<Mutex<Option<UploadBarrier>>>,
 ) -> io::Result<()> {
     peer.set_nodelay(true)?;
     let mut peer = AsyncBufReader::new(peer);
@@ -213,6 +275,19 @@ async fn observe_connection(
             .push(format!("{method} {path}"));
     }
     let websocket = path == "/v1/bridge/connect";
+    let upload = method == "POST" && path == "/v1/blobs";
+    let drop_ack = upload
+        && ack
+            .compare_exchange(FENCE_ACK, ACK_CLAIMED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+    let pause = upload
+        .then(|| {
+            barrier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        })
+        .flatten();
     let mut hub = TcpStream::connect(upstream).await?;
     hub.set_nodelay(true)?;
     hub.write_all(line.as_bytes()).await?;
@@ -238,6 +313,31 @@ async fn observe_connection(
         hub.write_all(b"Connection: close\r\n").await?;
     }
     hub.write_all(b"\r\n").await?;
+    if let Some(pause) = pause {
+        let _ = pause.arrived.send(());
+        pause.released.await.map_err(io::Error::other)?;
+    }
+    if drop_ack {
+        // The first final status is emitted only after the Hub finishes processing the
+        // upload. Close the client side before forwarding any part of that response.
+        let (read, mut write) = hub.split();
+        let mut response = AsyncBufReader::new(read);
+        let mut status = String::new();
+        let committed = async {
+            response.read_line(&mut status).await?;
+            if !status.starts_with("HTTP/1.1 201 ") {
+                return Err(io::Error::other(format!(
+                    "Expected committed upload: {status}"
+                )));
+            }
+            ack.store(ACK_DROPPED, Ordering::Release);
+            Ok(())
+        };
+        return tokio::select! {
+            result = committed => result,
+            copied = copy(&mut peer, &mut write) => copied.map(|_| ()),
+        };
+    }
     copy_bidirectional(&mut peer, &mut hub).await?;
     Ok(())
 }

@@ -12,10 +12,10 @@ use std::{
 };
 
 use cooplet_platform::{AdmissionGuard, MonoClock, MonoInstant, MonotonicClock, random_bytes};
-use cooplet_protocol::{ErrorCode, NodeId};
+use cooplet_protocol::{ErrorCode, MessageId, NodeId};
 use cooplet_storage::{DbActor, ReadPool};
 use tokio::{
-    sync::{Mutex, watch},
+    sync::{Mutex, broadcast, watch},
     task::{JoinHandle, JoinSet},
 };
 
@@ -38,6 +38,8 @@ pub struct NodeBridge {
     enrollment: Mutex<()>,
     shutdown: watch::Sender<bool>,
     session: watch::Sender<Option<ReverseHandle>>,
+    workflow_connection: watch::Sender<Option<u64>>,
+    workflow_answers: broadcast::Sender<MessageId>,
     terminal: watch::Sender<Option<ErrorCode>>,
     task: SyncMutex<Option<JoinHandle<()>>>,
     workers: SyncMutex<JoinSet<()>>,
@@ -48,6 +50,8 @@ impl Default for NodeBridge {
         let (binding, _) = watch::channel(BindingState::Unbound);
         let (shutdown, _) = watch::channel(false);
         let (session, _) = watch::channel(None);
+        let (workflow_connection, _) = watch::channel(None);
+        let (workflow_answers, _) = broadcast::channel(32);
         let (terminal, _) = watch::channel(None);
         Self {
             context: None,
@@ -56,6 +60,8 @@ impl Default for NodeBridge {
             enrollment: Mutex::new(()),
             shutdown,
             session,
+            workflow_connection,
+            workflow_answers,
             terminal,
             task: SyncMutex::new(None),
             workers: SyncMutex::new(JoinSet::new()),
@@ -110,6 +116,15 @@ impl NodeBridge {
     pub(crate) fn shutdown(&self) {
         self.shutdown.send_replace(true);
         self.session.send_replace(None);
+        self.workflow_connection.send_replace(None);
+    }
+
+    pub(crate) fn workflow_connection_changes(&self) -> watch::Receiver<Option<u64>> {
+        self.workflow_connection.subscribe()
+    }
+
+    pub(crate) fn workflow_answer_hints(&self) -> broadcast::Receiver<MessageId> {
+        self.workflow_answers.subscribe()
     }
 
     pub(crate) async fn drain(&self) {
@@ -173,6 +188,7 @@ async fn supervise(state: &NodeState, workspace_dir: PathBuf, bridge: std::sync:
         let (ready, exit) =
             session::run(&bridge, state, &workspace_dir, &hub, &limits, &stop).await;
         bridge.session.send_replace(None);
+        bridge.workflow_connection.send_replace(None);
         if let Some(code) = exit.terminal_code() {
             bridge.terminal.send_replace(Some(code));
             tracing::warn!(%code, "Node bridge reconnect halted");

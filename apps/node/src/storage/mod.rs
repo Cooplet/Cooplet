@@ -8,7 +8,7 @@ mod recovery;
 mod tests;
 
 pub use events::{MAX_EVENT_FRAME_BYTES, append_event, event_frame_too_large, read_event};
-pub(crate) use events::{check_next_event, json_encoded_len};
+pub(crate) use events::{check_next_event, json_encoded_len, read_node_id};
 pub use gc::NodeGcHooks;
 pub(crate) use gc::QUEUE_EXPIRED_DETAIL;
 pub use recovery::recover;

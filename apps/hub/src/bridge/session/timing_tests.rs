@@ -398,6 +398,7 @@ fn agent(name: &str, state: ParticipantState) -> TestResult<ParticipantWire> {
         action_hint: None,
         summary: None,
         can_respond_remotely: None,
+        workflow: None,
     })
 }
 

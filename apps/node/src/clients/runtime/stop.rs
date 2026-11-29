@@ -9,7 +9,7 @@ use std::{
 
 use cooplet_platform::AdmissionGuard;
 use cooplet_protocol::{
-    ErrorCode, EventKind, OperationId, ParticipantId, ParticipantKind, ParticipantState,
+    ErrorCode, EventKind, OperationId, ParticipantId, ParticipantKind, ParticipantState, RunId,
 };
 use cooplet_storage::{EventNotice, WriteOutcome};
 use futures_util::FutureExt;
@@ -20,11 +20,17 @@ use tokio::sync::watch;
 use utoipa::ToSchema;
 
 use crate::{
+    auth::WorkflowAccess,
     clients::{LifecycleBlock, LifecycleBlockKind, ProcessOwnership, StopMode, StopOutcome},
-    error::Result,
+    error::{NodeError, Result},
     now_ms,
     operations::{DelegatedOperation, Operation, OperationGuard, admission_expired},
     storage::revoke_participant_credentials,
+    workflows::{
+        agents::{STOP, WorkflowAgentCleanup, recover_run_once, verify_owned},
+        lifecycle::{WorkflowAttemptFence, interrupt_in_tx},
+        publish_operation_finished,
+    },
 };
 
 use super::{
@@ -130,7 +136,7 @@ impl AgentService {
             .0
             .operations
             .guard(actor, key, "agent.stop", &(&id, request))?;
-        self.stop_guarded(guard, id, request, None).await
+        self.stop_guarded(guard, id, request, None, None).await
     }
 
     pub(crate) async fn stop_delegated(
@@ -144,8 +150,30 @@ impl AgentService {
             .0
             .operations
             .guard_delegated(delegated, "agent.stop", &(&id, request))?;
-        self.stop_guarded(guard, id, request, Some(&delegated.admission))
+        self.stop_guarded(guard, id, request, Some(&delegated.admission), None)
             .await
+    }
+
+    pub(crate) async fn stop_workflow(
+        &self,
+        access: WorkflowAccess,
+        key: &str,
+        id: ParticipantId,
+        admission: &AdmissionGuard,
+        fence: Option<WorkflowAttemptFence>,
+    ) -> Result<StopAgentResponse> {
+        let guard = self
+            .0
+            .operations
+            .guard(access.run_id.as_str(), key, STOP, &id)?;
+        self.stop_guarded(
+            guard,
+            id,
+            StopAgentRequest::default(),
+            Some(admission),
+            Some((access, fence)),
+        )
+        .await
     }
 
     async fn stop_guarded(
@@ -154,20 +182,27 @@ impl AgentService {
         id: ParticipantId,
         request: StopAgentRequest,
         admission: Option<&AdmissionGuard>,
+        workflow: Option<(WorkflowAccess, Option<WorkflowAttemptFence>)>,
     ) -> Result<StopAgentResponse> {
         let op = &guard.operation;
         if let Some(value) = self.0.operations.lookup(op).await? {
             return decode(value);
         }
         let _mutation = self.mutation(&id)?;
-        let now = now_ms()?;
+        let now = now_ms().map_err(NodeError::from)?;
         let live = self.live_session(&id);
         let write_op = op.clone();
         let write_admission = admission.cloned();
+        let write_access = workflow.as_ref().map(|(access, _)| access.clone());
         let reserve = self
             .0
             .db
             .write(move |tx| -> WriteResult<_> {
+                let access = &write_access;
+                if let Some(access) = access {
+                    access.require_active(tx, now_ms().map_err(NodeError::from)?)?;
+                    verify_owned(tx, &access.run_id, &id)?;
+                }
                 if let Some(value) = write_op.lookup(tx)? {
                     return Ok(WriteOutcome::new(Reservation::Replay(value)));
                 }
@@ -236,6 +271,14 @@ impl AgentService {
                         .ok_or_else(|| busy("no_live_session", true))?;
                     StopWork::Cancel(row.state, live)
                 } else if row.state == ParticipantState::Stopped {
+                    if access.is_some() && row.binding.core.state_reason.as_deref() == Some("workflow_interrupted") {
+                        row.binding.core.state_reason = Some("workflow_stop".into());
+                        let binding = serde_json::to_string(&row.binding).map_err(bad_data)?;
+                        tx.execute(
+                            "UPDATE participants SET adapter_binding_json = ?2 WHERE participant_id = ?1",
+                            params![id.as_str(), binding],
+                        )?;
+                    }
                     StopWork::Finish(
                         stop_response(&write_op, &row, StopDisposition::AlreadyStopped),
                         None,
@@ -257,8 +300,11 @@ impl AgentService {
                 write_op.reserve(tx, now, Some(id.as_str()))?;
                 if let StopWork::Finish(response, _) = &work {
                     write_op.succeed(tx, now, response)?;
+                    if let Some(access) = access {
+                        events.push(publish_operation_finished(tx, &access.run_id, &write_op.id, now)?);
+                    }
                 }
-                Ok(WriteOutcome::with_events(Reservation::New(work), events))
+                Ok(write_op.confirm_reservation(WriteOutcome::with_events(Reservation::New(work), events)))
             })
             .await?;
         match reserve {
@@ -287,9 +333,15 @@ impl AgentService {
                             )
                             .await;
                         }
-                        let response = self.persist_stop(&row, clean, op).await;
-                        self.confirm_operation(op, response, "stop_result_unconfirmed")
-                            .await
+                        let response = self.persist_stop(&row, clean, op, workflow.clone()).await;
+                        let response = self
+                            .confirm_operation(op, response, "stop_result_unconfirmed")
+                            .await?;
+                        if !clean && workflow.is_some() {
+                            Err(unknown("workflow_agent_cleanup_unverified"))
+                        } else {
+                            Ok(response)
+                        }
                     }
                 }
             }
@@ -350,7 +402,7 @@ impl AgentService {
             Some(StopOutcome::AlreadyGone) => Some(busy("no_live_session", true)),
             _ => Some(unknown("cancel_outcome_unconfirmed")),
         };
-        let now = now_ms()?;
+        let now = now_ms().map_err(NodeError::from)?;
         let op = operation.clone();
         let saved = response.clone();
         let error = error.map(Arc::new);
@@ -384,6 +436,10 @@ impl AgentService {
     }
 
     async fn stop_transport(&self, row: &ParticipantRow) -> bool {
+        self.stop_transport_with_grace(row, true).await
+    }
+
+    async fn stop_transport_with_grace(&self, row: &ParticipantRow, protocol_stop: bool) -> bool {
         let key = (row.id.clone(), row.generation);
         let live = self
             .live_session(&row.id)
@@ -392,7 +448,7 @@ impl AgentService {
         let clean = if row.ownership == ProcessOwnership::Attached {
             true
         } else {
-            if let Some(live) = live {
+            if protocol_stop && let Some(live) = live {
                 let _ = tokio::time::timeout(
                     STOP_REQUEST_TIMEOUT,
                     live.adapter
@@ -411,8 +467,9 @@ impl AgentService {
         row: &ParticipantRow,
         clean: bool,
         operation: &Operation,
+        workflow: Option<(WorkflowAccess, Option<WorkflowAttemptFence>)>,
     ) -> Result<StopAgentResponse> {
-        let now = now_ms()?;
+        let now = now_ms().map_err(NodeError::from)?;
         let id = row.id.clone();
         let generation = row.generation;
         let boot_id = row
@@ -425,7 +482,12 @@ impl AgentService {
         let operation = operation.clone();
         self.0
             .operations
-            .finalize(move |tx| -> WriteResult<_> {
+            .finalize_native(workflow.is_some(), move |tx| -> WriteResult<_> {
+                if workflow.is_some()
+                    && let Some(saved) = operation.lookup_state(tx)?.terminal()
+                {
+                    return Ok(WriteOutcome::new(decode(saved?)?));
+                }
                 let mut row = load_participant(tx, &id)?.ok_or_else(not_found)?;
                 if row.generation != generation || row.state != ParticipantState::Stopping {
                     return Err(unknown("stop_generation_changed").into());
@@ -455,8 +517,172 @@ impl AgentService {
                     StopDisposition::CleanupUnverified
                 };
                 let response = stop_response(&operation, &row, disposition);
-                operation.succeed(tx, now, &response)?;
+                if let Some((access, fence)) = &workflow {
+                    if clean {
+                        operation.succeed(tx, now, &response)?;
+                    } else {
+                        let problem = unknown("workflow_agent_cleanup_unverified");
+                        operation.unknown(tx, now, Some(&problem))?;
+                        match access.require_active(tx, now) {
+                            Ok(()) => interrupt_in_tx(tx, access, now, fence.as_ref())?,
+                            Err(error) if error.code() == ErrorCode::Unauthorized => (),
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    events.push(publish_operation_finished(
+                        tx,
+                        &access.run_id,
+                        &operation.id,
+                        now,
+                    )?);
+                } else {
+                    operation.succeed(tx, now, &response)?;
+                }
                 Ok(WriteOutcome::with_events(response, events))
+            })
+            .await
+    }
+
+    pub(crate) async fn cleanup_workflow_agents(
+        &self,
+        run_id: &RunId,
+        reason: WorkflowAgentCleanup,
+    ) -> bool {
+        let run = run_id.clone();
+        let rows = self.0.reads.read(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT participant_id FROM participants WHERE ephemeral_for_run_id = ?1 AND process_ownership = 'managed'
+                 AND (state != 'stopped' OR runtime_pid IS NOT NULL
+                      OR json_extract(adapter_binding_json, '$.core.lifecycle_block') IS NOT NULL)",
+            )?;
+            Ok(statement.query_map([run.as_str()], |row| {
+                row.get::<_, String>(0)?.parse::<ParticipantId>().map_err(bad_data)
+            })?.collect::<rusqlite::Result<Vec<_>>>()?)
+        }).await;
+        let Ok(ids) = rows else {
+            return false;
+        };
+        let results = futures_util::future::join_all(
+            ids.into_iter()
+                .map(|id| self.cleanup_workflow_participant(run_id, id, reason, false)),
+        )
+        .await;
+        results
+            .into_iter()
+            .all(|result| result.is_ok_and(|clean| clean))
+    }
+
+    pub(crate) async fn cleanup_workflow_participant(
+        &self,
+        run_id: &RunId,
+        id: ParticipantId,
+        reason: WorkflowAgentCleanup,
+        protocol_stop: bool,
+    ) -> Result<bool> {
+        let mut changed = self.0.mutations_changed.subscribe();
+        let _mutation = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Ok(lease) = self.mutation(&id) {
+                    break Ok::<_, NodeError>(lease);
+                }
+                changed.changed().await.map_err(NodeError::internal)?;
+            }
+        })
+        .await
+        .map_err(|_| unknown("workflow_agent_cleanup_pending"))??;
+        // The mutation lease pins this participant generation until both cleanup
+        // and its receipt have settled. Verify ownership before touching its group.
+        let row = self.participant_row(&id).await?;
+        if row.ephemeral_for_run_id.as_deref() != Some(run_id.as_str()) {
+            return Err(not_found());
+        }
+        if row.ownership != ProcessOwnership::Managed {
+            return Err(unknown("workflow_agent_cleanup_unverified"));
+        }
+        let clean = if row.cleanly_stopped() {
+            true
+        } else {
+            let run = run_id.clone();
+            let generation = row.generation;
+            let stopping = self.0.operations.finalize(move |tx| -> WriteResult<()> {
+                let mut current = load_participant(tx, &id)?.ok_or_else(not_found)?;
+                if current.generation != generation
+                    || current.ephemeral_for_run_id.as_deref() != Some(run.as_str())
+                {
+                    return Err(unknown("workflow_agent_cleanup_unconfirmed").into());
+                }
+                let mut events = Vec::new();
+                if current.state != ParticipantState::Stopping {
+                    transition_stopping(
+                        tx,
+                        &mut current,
+                        now_ms().map_err(NodeError::from)?,
+                        Some(run.as_str()),
+                        &mut events,
+                    )?;
+                }
+                Ok(WriteOutcome::with_events((), events))
+            });
+            let (marked, clean) = tokio::join!(
+                stopping,
+                self.stop_transport_with_grace(&row, protocol_stop)
+            );
+            if let Err(error) = marked {
+                tracing::warn!(%error, participant_id = %row.id, "Could not journal workflow agent shutdown before cleanup");
+            }
+            let key = (row.id.clone(), row.generation);
+            if clean {
+                remove_runtime_dir(self.0.config.state_dir.clone(), key).await;
+            }
+            clean
+        };
+        let run = run_id.clone();
+        let boot_id = self.0.boot.current();
+        self.0
+            .operations
+            .record_proof(move |tx| -> WriteResult<_> {
+                let mut current = load_participant(tx, &row.id)?.ok_or_else(not_found)?;
+                if current.generation != row.generation
+                    || current.ephemeral_for_run_id.as_deref() != Some(run.as_str())
+                {
+                    return Err(unknown("workflow_agent_cleanup_unconfirmed").into());
+                }
+                let now = now_ms().map_err(NodeError::from)?;
+                revoke_participant_credentials(tx, now, current.id.as_str())?;
+                // A preceding commit may have succeeded without an acknowledgement.
+                if clean && current.cleanly_stopped() {
+                    return Ok(WriteOutcome::with_events(
+                        true,
+                        recover_run_once(tx, now, &run)?,
+                    ));
+                }
+                if !clean
+                    && current.state == ParticipantState::Unknown
+                    && current.binding.core.state_reason.as_deref() == Some("cleanup_unverified")
+                {
+                    return Ok(WriteOutcome::new(false));
+                }
+                let mut events = Vec::new();
+                finish_stop(
+                    tx,
+                    &mut current,
+                    StopUpdate {
+                        now,
+                        clean,
+                        boot_id: boot_id.clone(),
+                        reason: if clean {
+                            reason.as_str()
+                        } else {
+                            "cleanup_unverified"
+                        },
+                        actor: Some(run.as_str()),
+                    },
+                    &mut events,
+                )?;
+                if clean {
+                    events.extend(recover_run_once(tx, now, &run)?);
+                }
+                Ok(WriteOutcome::with_events(clean, events))
             })
             .await
     }
@@ -506,6 +732,18 @@ impl AgentService {
         }
         let results =
             futures_util::future::join_all(by_participant.into_iter().map(|(id, gens)| async move {
+                let participant = id.clone();
+                let workflow_owned = self.0.reads.read(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM participants p JOIN workflow_runs r ON r.run_id = p.ephemeral_for_run_id
+                           WHERE p.participant_id = ?1 AND (r.state = 'running' OR (r.state = 'interrupted' AND r.finished_at_ms IS NULL)))",
+                        [participant.as_str()],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                }).await?;
+                if workflow_owned {
+                    return Ok(());
+                }
                 let mut first_error = None;
                 for generation in gens {
                     let key = (id.clone(), generation);
@@ -559,7 +797,7 @@ impl AgentService {
     async fn shutdown_session(&self, key: &SessionKey) -> Result<()> {
         let _mutation = self.mutation(&key.0)?;
         let (id, generation) = key.clone();
-        let now = now_ms()?;
+        let now = now_ms().map_err(NodeError::from)?;
         let row = self
             .0
             .operations
@@ -582,7 +820,7 @@ impl AgentService {
         if clean {
             remove_runtime_dir(self.0.config.state_dir.clone(), key.clone()).await;
         }
-        let now = now_ms()?;
+        let now = now_ms().map_err(NodeError::from)?;
         let boot_id = row
             .binding
             .core

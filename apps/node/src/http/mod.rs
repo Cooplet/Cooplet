@@ -6,7 +6,7 @@ use tokio::sync::watch;
 
 use crate::{
     auth::Auth, bridge::NodeBridge, clients::AgentService, delivery::DeliveryService,
-    operations::OperationBook,
+    operations::OperationBook, workflows::lifecycle::WorkflowService,
 };
 
 pub(crate) mod blobs;
@@ -20,7 +20,9 @@ mod router;
 mod routes;
 mod tasks;
 mod threads;
+mod workflows;
 
+pub(crate) use extract::required_key;
 pub use extract::{Caller, Json, OptionalJson, Path, Query, idempotency_key};
 pub use openapi::openapi_json;
 pub use router::router;
@@ -38,6 +40,8 @@ pub struct NodeState {
     pub agents: Arc<AgentService>,
     pub delivery: Arc<DeliveryService>,
     pub bridge: Arc<NodeBridge>,
+    pub workflows: Arc<WorkflowService>,
     pub shutdown: watch::Sender<bool>,
     pub tasks: Arc<Tasks>,
+    pub(crate) ask_watchers: crate::workflows::ask::AskWatchers,
 }

@@ -6,12 +6,13 @@ use std::{
 
 use cooplet_platform::AdmissionGuard;
 use cooplet_protocol::{
-    ErrorCode, OperationId, ProblemDetails, canonical_sha256, validate_idempotency_key,
+    ErrorCode, OperationId, ProblemDetails, RunId, canonical_sha256, validate_idempotency_key,
 };
 use cooplet_storage::{DbActor, ReadPool, StorageError, WriteError, WriteFailure, WriteOutcome};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::{
     error::{NodeError, Result},
@@ -46,6 +47,17 @@ pub(crate) enum ReceiptLookup {
 }
 
 impl ReceiptLookup {
+    pub(crate) fn terminal(self) -> Option<Result<Value>> {
+        match self {
+            Self::Missing | Self::Pending { .. } => None,
+            Self::Succeeded(value) => Some(Ok(value)),
+            Self::Failed(error) => Some(Err(error)),
+            Self::Unknown { id, problem, .. } => {
+                Some(Err(problem.unwrap_or_else(|| unconfirmed(id))))
+            }
+        }
+    }
+
     fn into_result(self, attempt: &OperationId) -> Result<Option<Value>> {
         match self {
             Self::Missing => Ok(None),
@@ -65,6 +77,7 @@ pub struct OperationBook {
     db: DbActor,
     reads: ReadPool,
     active: Arc<Mutex<ActiveOperations>>,
+    shutdown: watch::Receiver<bool>,
 }
 
 #[derive(Clone)]
@@ -123,12 +136,39 @@ impl OperationGuard {
     }
 }
 
+fn retryable_journal_error(error: &StorageError) -> bool {
+    match error {
+        StorageError::CommitFailed(_)
+        | StorageError::WriteOutcomeUnknown
+        | StorageError::StorageFull => true,
+        StorageError::Sqlite(error) => matches!(
+            error.sqlite_error_code(),
+            Some(
+                rusqlite::ErrorCode::DatabaseBusy
+                    | rusqlite::ErrorCode::DatabaseLocked
+                    | rusqlite::ErrorCode::SystemIoFailure
+                    | rusqlite::ErrorCode::OperationInterrupted
+            )
+        ),
+        _ => false,
+    }
+}
+
 impl OperationBook {
     pub fn new(db: DbActor, reads: ReadPool) -> Self {
+        Self::with_shutdown(db, reads, watch::channel(false).1)
+    }
+
+    pub(crate) fn with_shutdown(
+        db: DbActor,
+        reads: ReadPool,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
         Self {
             db,
             reads,
             active: Arc::default(),
+            shutdown,
         }
     }
 
@@ -141,6 +181,43 @@ impl OperationBook {
     ) -> Result<OperationGuard> {
         let hash = canonical_sha256(request).map_err(NodeError::internal)?;
         self.guard_with_hash(actor_id, key, kind, Some(hash), None)
+    }
+
+    /// Prepare an operation whose reservation and replay are serialized by the
+    /// writer transaction. Concurrent callers may attach to the same receipt.
+    pub(crate) fn prepare(
+        &self,
+        actor_id: &str,
+        key: &str,
+        kind: &'static str,
+        request: &(impl Serialize + ?Sized),
+    ) -> Result<Operation> {
+        validate_idempotency_key(key)
+            .map_err(|_| NodeError::new(ErrorCode::InvalidRequest, "Invalid Idempotency-Key"))?;
+        Ok(Operation {
+            id: OperationId::generate()?,
+            actor_id: actor_id.into(),
+            key: key.into(),
+            kind,
+            hash: canonical_sha256(request).map_err(NodeError::internal)?,
+            bridge_origin: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn workflow_turn_is_settled(&self, id: &OperationId) -> Result<bool> {
+        let id = id.clone();
+        Ok(self
+            .reads
+            .read(move |conn| {
+                Ok(conn.query_row(
+                "SELECT state != 'in_progress' OR result_json IS NOT NULL OR error_json IS NOT NULL
+                 FROM operations WHERE operation_id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )?)
+            })
+            .await?)
     }
 
     pub(crate) fn guard_delegated(
@@ -279,6 +356,52 @@ impl OperationBook {
             .await?
     }
 
+    /// Retain an observed outcome while waiting for the local journal.
+    /// The transaction must be idempotent across an ambiguous commit.
+    pub(crate) async fn record_proof<T, F>(&self, write: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Transaction<'_>) -> std::result::Result<WriteOutcome<T>, WriteError<NodeError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let write = Arc::new(write);
+        let mut delay = Duration::from_millis(20);
+        loop {
+            let attempt = write.clone();
+            match self.db.write_wait(move |tx| attempt(tx)).await {
+                Err(WriteFailure::Storage(error))
+                    if !*self.shutdown.borrow() && retryable_journal_error(&error) =>
+                {
+                    if delay == Duration::from_millis(20) {
+                        tracing::warn!("Retrying the workflow journal after a storage error");
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+                result => return result.map_err(Into::into),
+            }
+        }
+    }
+
+    /// A workflow waits for its receipt after HTTP 202. Keep the observed
+    /// outcome until recorded. Other callers retain their bounded HTTP finalizer.
+    pub(crate) async fn finalize_native<T, F>(&self, workflow: bool, write: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Transaction<'_>) -> std::result::Result<WriteOutcome<T>, WriteError<NodeError>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        if workflow {
+            self.record_proof(write).await
+        } else {
+            self.finalize(write).await
+        }
+    }
+
     /// Wait briefly for capacity on a finalizing write after an external effect.
     pub async fn finalize<T, F>(&self, write: F) -> Result<T>
     where
@@ -305,6 +428,21 @@ impl OperationBook {
 }
 
 impl Operation {
+    /// Attach only to the transaction that inserted this globally unique ID.
+    pub(crate) fn confirm_reservation<T>(&self, outcome: WriteOutcome<T>) -> WriteOutcome<T> {
+        outcome.with_commit_witness(
+            "SELECT 1 FROM operations WHERE operation_id = ?1",
+            [self.id.to_string().into()],
+        )
+    }
+
+    pub(crate) fn owns_pending(&self, conn: &Connection, resource: &str) -> Result<bool> {
+        Ok(
+            matches!(self.lookup_state(conn)?, ReceiptLookup::Pending { id, resource_id: Some(owner) }
+            if id == self.id.as_str() && owner == resource),
+        )
+    }
+
     pub fn lookup(&self, conn: &Connection) -> Result<Option<Value>> {
         self.lookup_state(conn)?.into_result(&self.id)
     }
@@ -342,7 +480,17 @@ impl Operation {
         match state.as_str() {
             "accepted" | "in_progress" => Ok(ReceiptLookup::Pending { id, resource_id }),
             "succeeded" => decode(value).map(ReceiptLookup::Succeeded),
-            "failed" => Ok(ReceiptLookup::Failed(NodeError(Box::new(decode(error)?)))),
+            "failed" => {
+                let mut problem = NodeError(Box::new(decode(error)?));
+                if problem.code() == ErrorCode::InternalError
+                    && RunId::parse(&self.actor_id).is_ok()
+                {
+                    // A workflow can verify this terminal failure against its own
+                    // effect key, even if the original HTTP response was lost.
+                    problem = problem.with_extension("operation_id", id);
+                }
+                Ok(ReceiptLookup::Failed(problem))
+            }
             "unknown" => {
                 let problem = error
                     .map(|error| decode(Some(error)).map(|details| NodeError(Box::new(details))))
@@ -521,6 +669,33 @@ mod tests {
     use cooplet_protocol::RequestId;
 
     use super::*;
+
+    #[test]
+    fn replayed_internal_failure_identifies_the_committed_workflow_operation()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(crate::storage::MIGRATIONS[0].sql)?;
+        let mut op = Operation {
+            id: OperationId::generate()?,
+            actor_id: RunId::generate()?.to_string(),
+            key: "spawn".into(),
+            kind: "workflow.agent.spawn",
+            hash: canonical_sha256(&"input")?,
+            bridge_origin: None,
+        };
+        let original_id = op.id.clone();
+        let tx = db.transaction()?;
+        op.reserve(&tx, 1, None)?;
+        op.fail(&tx, 2, &NodeError::new(ErrorCode::InternalError, "Failed"))?;
+        tx.commit()?;
+
+        op.id = OperationId::generate()?;
+        let ReceiptLookup::Failed(problem) = op.lookup_state(&db)? else {
+            return Err("Expected a saved failure".into());
+        };
+        assert_eq!(problem.0.extensions["operation_id"], original_id.as_str());
+        Ok(())
+    }
 
     #[test]
     fn problem_budget_preserves_ids_and_reserves_room_for_request_id()

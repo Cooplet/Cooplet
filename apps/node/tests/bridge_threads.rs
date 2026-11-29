@@ -6,6 +6,10 @@ mod bridge_hub;
 mod mock_adapter;
 #[path = "common/test_node.rs"]
 mod test_node;
+#[path = "workflows/bridge_ask.rs"]
+mod workflow_ask;
+#[path = "workflows/bridge_threads.rs"]
+mod workflow_threads;
 
 use std::{
     ffi::{OsStr, OsString},

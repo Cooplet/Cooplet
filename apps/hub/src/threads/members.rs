@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    auth::AuthenticatedCaller,
+    auth::{AuthenticatedCaller, decode_scope},
     error::HubError,
     storage::sql::{parse_col, parse_opt_col},
 };
@@ -42,7 +42,9 @@ pub(super) fn validate_member_input(
     if let Some((node_id, participant_id)) = body.member_key.split_once('/') {
         let node_id = NodeId::parse(node_id)?;
         let _ = ParticipantId::parse(participant_id)?;
-        if caller.source_node_id().is_none() && !caller.allows_node(&node_id) {
+        if (caller.source_node_id().is_none() || caller.is_workflow_run())
+            && !caller.allows_node(&node_id)
+        {
             return Err(store::forbidden(
                 "This credential cannot add the requested node.",
             ));
@@ -65,17 +67,21 @@ impl MemberAddress {
         if let Some((node_id, participant_id)) = key.split_once('/') {
             let node_id = NodeId::parse(node_id)?;
             let participant = ParticipantId::parse(participant_id)?;
-            if caller.source_node_id().is_none() && !caller.allows_node(&node_id) {
+            if (caller.source_node_id().is_none() || caller.is_workflow_run())
+                && !caller.allows_node(&node_id)
+            {
                 return Err(store::forbidden(
                     "This credential cannot add the requested node.",
                 ));
             }
+            let is_workflow_self = caller.is_workflow_run() && key == caller.actor_id();
             let name = db
                 .query_row(
                     "SELECT p.name FROM node_participants p JOIN nodes n USING(node_id)
                  WHERE p.node_id=?1 AND p.participant_id=?2 AND n.revoked_at_ms IS NULL
-                   AND p.kind IN ('human','agent') AND p.synced_epoch=n.session_epoch",
-                    params![node_id.as_str(), participant.as_str()],
+                   AND (p.kind IN ('human','agent') OR (?3 AND p.kind='system'))
+                   AND p.synced_epoch=n.session_epoch",
+                    params![node_id.as_str(), participant.as_str(), is_workflow_self],
                     |row| row.get(0),
                 )
                 .optional()?
@@ -231,14 +237,63 @@ pub(super) fn add_creator(
     thread_id: &ThreadId,
     creator_handle: Option<String>,
 ) -> Result<(), HubError> {
+    let workflow = ctx.caller.is_workflow_run();
     let request = ThreadMemberJoinRequest {
         member_key: ctx.caller.actor_id().to_owned(),
-        handle: creator_handle,
+        handle: creator_handle.or_else(|| {
+            ctx.caller
+                .participant_id()
+                .filter(|_| workflow)
+                .map(ToString::to_string)
+        }),
         role: Some(ThreadRole::Owner),
-        wake_policy: None,
+        wake_policy: workflow.then_some(ThreadWakePolicy::Muted),
         delivery_mode: None,
     };
     add(ctx, thread_id, 0, request)?;
+    Ok(())
+}
+
+pub(super) fn require_workflow_owner(ctx: &Mutation<'_>, key: &str) -> Result<(), HubError> {
+    if UserId::parse(key).is_err() && ServicePrincipalId::parse(key).is_err() {
+        return Err(HubError::invalid(
+            "A permanent owner must be a Hub principal.",
+        ));
+    }
+    let scopes: String = ctx
+        .tx
+        .query_row(
+            "SELECT scopes_json FROM principals
+         WHERE principal_id=?1 AND disabled_at_ms IS NULL",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(store::not_found)?;
+    if !decode_scope(&scopes)?.contains(&ServiceScope::Collaborate) {
+        return Err(store::not_found());
+    }
+    Ok(())
+}
+
+pub(super) fn add_workflow_owner(
+    ctx: &mut Mutation<'_>,
+    id: &ThreadId,
+    key: String,
+) -> Result<(), HubError> {
+    require_workflow_owner(ctx, &key)?;
+    add(
+        ctx,
+        id,
+        0,
+        ThreadMemberJoinRequest {
+            member_key: key,
+            handle: None,
+            role: Some(ThreadRole::Owner),
+            wake_policy: Some(ThreadWakePolicy::Muted),
+            delivery_mode: None,
+        },
+    )?;
     Ok(())
 }
 

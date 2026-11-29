@@ -9,7 +9,7 @@ mod tls;
 
 pub use auth::{
     BearerToken, IDEMPOTENCY_KEY, X_COOPLET_FILENAME, X_COOPLET_HUB, X_COOPLET_PARTICIPANT,
-    X_COOPLET_SHA256,
+    X_COOPLET_SHA256, X_COOPLET_WORKFLOW,
 };
 pub use blobs::{
     BlobDownload, BlobUploadOutcome, BlobUploadSpec, DownloadedBlob, UploadVerification,

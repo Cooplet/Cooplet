@@ -29,7 +29,8 @@ use super::{
     events::{Observations, ProtocolResult, Snapshot, SubmittedInput, native_id},
 };
 use crate::clients::{
-    AdapterEvent, ApprovalDecision, ApprovalWait, ParticipantRuntimeState as State,
+    AdapterEvents, ApprovalDecision, ApprovalWait, ParticipantRuntimeState as State,
+    adapter_event_channel,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -111,6 +112,7 @@ pub(super) enum Operation {
     },
     Initialized,
     Turn {
+        purpose: crate::clients::TurnPurpose,
         operation_key: String,
         rendered: String,
         tool: Option<(&'static str, u64)>,
@@ -170,13 +172,9 @@ impl Drop for Session {
 }
 
 impl Session {
-    pub(super) fn start(
-        wire: Wire,
-        generation: u64,
-        hint: String,
-    ) -> (Self, mpsc::Receiver<AdapterEvent>) {
+    pub(super) fn start(wire: Wire, generation: u64, hint: String) -> (Self, AdapterEvents) {
         let (requests, commands) = mpsc::channel(MAX_PENDING);
-        let (event_tx, events) = mpsc::channel(128);
+        let (event_tx, events) = adapter_event_channel(128);
         let (stop, stopping) = watch::channel(());
         let (snapshots, snapshot) = watch::channel(Snapshot::default());
         let observations = Observations::new(generation, hint, event_tx, snapshots);
@@ -439,16 +437,19 @@ fn send(
 
     match operation {
         Operation::Turn {
+            purpose,
             operation_key,
             schema,
             ..
         } => {
+            let workflow_key =
+                (purpose == crate::clients::TurnPurpose::Workflow).then(|| operation_key.clone());
             let input = if named_output {
                 SubmittedInput::NamedOutput
             } else {
                 SubmittedInput::UserMessage(operation_key)
             };
-            observed.begin_submit(input, schema.is_some());
+            observed.begin_submit(input, schema.is_some(), workflow_key);
         }
         Operation::Approval { .. } => {
             observed.approvals.consume_current();
@@ -498,6 +499,7 @@ fn prepare(operation: &Operation, observed: &Observations, id: u64) -> Result<Pr
             tool,
             schema,
             admission,
+            ..
         } => {
             if admission.is_expired() {
                 return Err(Failure::Expired);

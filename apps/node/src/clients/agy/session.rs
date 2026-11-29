@@ -18,11 +18,10 @@ use super::{
     inbound::InboundDuringWrite,
 };
 use crate::clients::{
-    AdapterEvent, AdapterEventKind, ParticipantRuntimeState, StopOutcome, SubmitOutcome,
-    SubmitTurnRequest, TurnFinishStatus,
+    AdapterEvent, AdapterEventKind, AdapterEventSender, AdapterEvents, ParticipantRuntimeState,
+    StopOutcome, SubmitOutcome, SubmitTurnRequest, TurnFinishStatus, adapter_event_channel,
 };
 
-const MAX_TURN_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct Session {
@@ -43,9 +42,9 @@ impl Session {
         wire: Wire,
         session_id: String,
         fail_fast_window: Duration,
-    ) -> (Self, mpsc::Receiver<AdapterEvent>) {
+    ) -> (Self, AdapterEvents) {
         let (commands, mut requests) = mpsc::channel(8);
-        let (events, event_stream) = mpsc::channel(16);
+        let (events, event_stream) = adapter_event_channel(16);
         let (state, observation) = watch::channel(Observation {
             runtime: ParticipantRuntimeState::Idle,
             prompt_id: None,
@@ -238,7 +237,7 @@ fn closed_submit() -> SubmitOutcome {
 
 struct Actor {
     session_id: String,
-    events: mpsc::Sender<AdapterEvent>,
+    events: AdapterEventSender,
     state: watch::Sender<Observation>,
     event_seq: u64,
     turn: Option<Turn>,
@@ -250,8 +249,52 @@ struct Turn {
     id: u64,
     first_write: Arc<OnceLock<std::time::Instant>>,
     operation_key: String,
-    text: String,
+    text: TurnText,
     cancellation: Option<oneshot::Sender<StopOutcome>>,
+}
+
+enum TurnText {
+    Delivery(String),
+    Workflow(crate::clients::BoundedTurnText),
+}
+
+impl TurnText {
+    fn new(purpose: crate::clients::TurnPurpose) -> Self {
+        match purpose {
+            crate::clients::TurnPurpose::Workflow => {
+                Self::Workflow(crate::clients::BoundedTurnText::default())
+            }
+            crate::clients::TurnPurpose::Delivery => Self::Delivery(String::new()),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Delivery(text) => text.clear(),
+            Self::Workflow(text) => *text = crate::clients::BoundedTurnText::default(),
+        }
+    }
+
+    fn push(&mut self, text: &str) -> Result<(), Fault> {
+        const MAX_DELIVERY_TEXT_BYTES: usize = 2 * 1024 * 1024;
+        match self {
+            Self::Delivery(output) => {
+                if text.len() > MAX_DELIVERY_TEXT_BYTES - output.len() {
+                    return Err(Fault::TextLimit);
+                }
+                output.push_str(text);
+            }
+            Self::Workflow(output) => output.push(text),
+        }
+        Ok(())
+    }
+
+    fn finish(self, status: TurnFinishStatus) -> (TurnFinishStatus, String) {
+        match self {
+            Self::Delivery(text) => (status, text),
+            Self::Workflow(output) => output.finish(status),
+        }
+    }
 }
 
 impl Actor {
@@ -351,8 +394,8 @@ impl Actor {
                 self.turn = Some(Turn {
                     id,
                     first_write: pending.started.clone(),
+                    text: TurnText::new(request.purpose),
                     operation_key: request.operation_key,
-                    text: String::new(),
                     cancellation: None,
                 });
                 wire.pump_write(pending, |frame| {
@@ -486,10 +529,7 @@ impl Actor {
             && content["type"] == "text"
             && let Some(text) = content["text"].as_str()
         {
-            if text.len() > MAX_TURN_TEXT_BYTES - turn.text.len() {
-                return Err(Fault::TextLimit);
-            }
-            turn.text.push_str(text);
+            turn.text.push(text)?;
         }
         Ok(())
     }
@@ -514,11 +554,12 @@ impl Actor {
                 TurnFinishStatus::Failed
             }
         };
+        let (output_status, text) = turn.text.finish(status);
         self.emit(AdapterEventKind::TurnCompleted {
             native_turn_id: None,
             operation_key: Some(turn.operation_key),
-            status,
-            text: turn.text,
+            status: output_status,
+            text,
             structured: None,
         })
         .await?;

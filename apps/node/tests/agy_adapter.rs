@@ -21,7 +21,7 @@ use cooplet_node::{
         LEVEL1_COLLABORATION_INSTRUCTIONS, ManagedProcessSpawner, OpenedSession,
         ParticipantRuntimeState, SessionOpenMode, SessionOpenRequest, SpawnManagedError,
         SpawnedManagedProcess, StopMode, StopOutcome, SubmitOutcome, SubmitTurnRequest,
-        TuiAttachPlan, TurnFinishStatus, TurnInput, VerifiedAuthor,
+        TuiAttachPlan, TurnFinishStatus, TurnInput, TurnPurpose, VerifiedAuthor,
         agy::{AgyAdapter, AgyAdapterConfig},
     },
     config::{NodeConfig, operator_path},
@@ -254,6 +254,7 @@ fn direct(kind: AuthorKind, body: &str, replies: bool) -> TestResult<TurnInput> 
 
 fn turn(input: TurnInput, key: &str) -> SubmitTurnRequest {
     SubmitTurnRequest {
+        purpose: TurnPurpose::Delivery,
         operation_key: key.into(),
         message_id: match &input {
             TurnInput::Direct(msg) => Some(msg.message_id.clone()),
@@ -1049,6 +1050,79 @@ async fn post_ack_fault_waits_for_submit_exit_before_emitting_unknown() -> TestR
             AdapterEventKind::StateChanged(ParticipantRuntimeState::Unknown { .. })
         ));
         assert!(session.events.recv().await.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn submission_purpose_selects_the_acp_text_limit_for_identical_operation_keys() -> TestResult
+{
+    let key = cooplet_protocol::OperationId::generate()?.to_string();
+    for (purpose, mode, expected, length) in [
+        (TurnPurpose::Delivery, "text-limit", None, 0),
+        (
+            TurnPurpose::Workflow,
+            "workflow-text",
+            Some(TurnFinishStatus::Completed),
+            2 * 1024 * 1024 + 3,
+        ),
+        (
+            TurnPurpose::Workflow,
+            "workflow-text-limit",
+            Some(TurnFinishStatus::ResultTooLarge),
+            0,
+        ),
+    ] {
+        let tree = Tree::new()?;
+        tree.mode(mode)?;
+        let adapter = AgyAdapter::new(tree.config());
+        let owner = Arc::new(Spawner::new(tree.0.clone()));
+        let mut session = adapter
+            .create_or_resume(open_request(&tree, owner.clone(), SessionOpenMode::Create)?)
+            .await?;
+        let mut request = turn(direct(AuthorKind::Service, "fixture turn", false)?, &key);
+        request.purpose = purpose;
+        request.message_id = None;
+        assert!(matches!(
+            adapter.submit_turn(&session.handle, request).await,
+            SubmitOutcome::Accepted {
+                native_turn_id: None
+            }
+        ));
+        assert!(matches!(
+            event(&mut session, 1).await?,
+            AdapterEventKind::StateChanged(ParticipantRuntimeState::Working)
+        ));
+        tree.release()?;
+        let completion = event(&mut session, 2).await?;
+        let Some(expected) = expected else {
+            assert!(matches!(
+                completion,
+                AdapterEventKind::StateChanged(ParticipantRuntimeState::Unknown { .. })
+            ));
+            assert!(session.events.recv().await.is_none());
+            continue;
+        };
+        let AdapterEventKind::TurnCompleted {
+            status,
+            operation_key,
+            text,
+            structured: None,
+            ..
+        } = completion
+        else {
+            return Err("Expected a bounded Agy workflow completion".into());
+        };
+        assert_eq!(status, expected);
+        assert_eq!(operation_key.as_deref(), Some(key.as_str()));
+        assert_eq!(text.len(), length);
+        if length != 0 {
+            assert!(text.ends_with("end"));
+        }
+        assert!(matches!(
+            event(&mut session, 3).await?,
+            AdapterEventKind::StateChanged(ParticipantRuntimeState::Idle)
+        ));
     }
     Ok(())
 }

@@ -19,3 +19,5 @@ The workspace fitness tests enforce these internal dependency permissions.
 Keep the protocol free of I/O. It may not depend on Tokio, SQLite, Axum, reqwest, or libc. The client may not depend on Axum or SQLite. Keep unsafe code confined to `cooplet-platform` with a safety argument for each block. Keep production Rust free of unchecked unwraps, panics, and other constructs denied by the workspace Clippy policy.
 
 Preserve the gcc-only build and ring-backed Rustls configuration when adding dependencies. Keep workflow SDK code strict, ESM, and erasable by a TypeScript-stripping runtime. Generate API contracts from Rust code when adding endpoints.
+
+Before the first product release, edit the initial SQLite schemas in place and keep `user_version = 1`. Support one current storage and wire format. Reject incompatible development state before writing. Use a fresh state directory to continue development after an incompatible change. Do not add migration paths or compatibility shims for unreleased formats.

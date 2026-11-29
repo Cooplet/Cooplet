@@ -23,6 +23,7 @@ use cooplet_protocol::{
 use cooplet_storage::WriteOutcome;
 use rusqlite::params;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 #[path = "common/doctor.rs"]
@@ -137,6 +138,125 @@ fn command(state: &Path, args: &[&str]) -> TestResult<std::process::Output> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(output)
+}
+
+#[tokio::test]
+async fn daemon_rejects_foreign_sqlite_objects_before_opening_the_writer() -> TestResult {
+    for version in [0, 1] {
+        let directory = TestDirectory::new()?;
+        let state = directory.state();
+        fs::create_dir(&state)?;
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+        let path = state.join("node.sqlite3");
+        let sqlite = rusqlite::Connection::open(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        sqlite.execute_batch("PRAGMA page_size=4096; PRAGMA auto_vacuum=INCREMENTAL;")?;
+        if version == 1 {
+            sqlite.execute_batch(include_str!("../src/storage/001-node.sql"))?;
+        }
+        sqlite.pragma_update(None, "user_version", version)?;
+        sqlite.execute_batch(
+            "CREATE TABLE foreign_table(value TEXT NOT NULL);
+             INSERT INTO foreign_table VALUES ('unmodified');",
+        )?;
+        let before = snapshot(&sqlite)?;
+        drop(sqlite);
+        let digest = Sha256::digest(fs::read(&path)?);
+        let mut child = Process::new(
+            Command::new(COOPLET)
+                .args(["node", "run", "--state-dir"])
+                .arg(&state)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?;
+        assert!(
+            !child.wait().await?.success(),
+            "Accepted schema at version {version}"
+        );
+        let mut output = String::new();
+        child.stdout()?.read_line(&mut output)?;
+        assert!(
+            output.is_empty(),
+            "Published ready before rejecting version {version}"
+        );
+        let mut diagnostic = String::new();
+        std::io::Read::read_to_string(
+            &mut child.0.stderr.take().ok_or("Missing Node diagnostic")?,
+            &mut diagnostic,
+        )?;
+        let expected = if version == 0 {
+            "unversioned Node database already contains schema objects"
+        } else {
+            "Node schema does not match migration v1"
+        };
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+        assert!(!operator_path(&state).try_exists()?);
+        assert!(!state.join(MASTER_FILE).try_exists()?);
+        assert!(!state.join("node.sqlite3-wal").try_exists()?);
+        assert!(!state.join("node.sqlite3-shm").try_exists()?);
+        assert_eq!(Sha256::digest(fs::read(&path)?), digest);
+        let read = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        assert_eq!(snapshot(&read)?, before);
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+struct DatabaseSnapshot {
+    version: i64,
+    objects: Vec<(String, String)>,
+    value: String,
+}
+
+fn snapshot(conn: &rusqlite::Connection) -> TestResult<DatabaseSnapshot> {
+    let version = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let objects = conn
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let value = conn.query_row("SELECT value FROM foreign_table", [], |row| row.get(0))?;
+    Ok(DatabaseSnapshot {
+        version,
+        objects,
+        value,
+    })
+}
+
+#[tokio::test]
+async fn daemon_initializes_an_empty_unversioned_database() -> TestResult {
+    let directory = TestDirectory::new()?;
+    let state = directory.state();
+    fs::create_dir(&state)?;
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    let path = state.join("node.sqlite3");
+    let sqlite = rusqlite::Connection::open(&path)?;
+    sqlite.execute_batch("PRAGMA page_size=4096; PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")?;
+    drop(sqlite);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert!(fs::metadata(&path)?.len() > 0);
+    let (mut daemon, ready) = run_process(&state).await?;
+    assert!(ready["node_id"].is_string());
+    command(&state, &["node", "stop"])?;
+    assert!(daemon.wait().await?.success());
+    let sqlite =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version: i64 = sqlite.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let tables: i64 = sqlite.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    let columns: i64 = sqlite.query_row(
+        "SELECT count(*) FROM pragma_table_info('workflow_runs')
+         WHERE name IN ('origin_json', 'attempt_boot_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!((version, tables, columns), (1, 11, 2));
+    Ok(())
 }
 
 #[tokio::test]

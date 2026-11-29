@@ -47,7 +47,7 @@ fn empty_roster() -> Value {
 }
 
 #[test]
-fn all_ten_bridge_payloads_are_strict() -> TestResult {
+fn bridge_payloads_are_strict() -> TestResult {
     strict_round_trip::<HelloAckPayload>(json!({
         "hub_id":"hub_00000000000000000000000000","node_id":"node_00000000000000000000000000",
         "max_inflight_commands":8,"max_inflight_threads":16,"pending_op_ids":[]
@@ -74,6 +74,10 @@ fn all_ten_bridge_payloads_are_strict() -> TestResult {
         "request_id":OP,"caller":{"type":"participant","participant_id":PART},
         "operation":{"type":"thread_get","thread_id":THREAD}
     }))?;
+    strict_round_trip::<NodeRequestPayload>(json!({
+        "request_id":OP,"caller":{"type":"workflow_run","run_id":"run_00000000000000000000000000","attempt_generation":1,"origin":null},
+        "operation":{"type":"workflow_attest"}
+    }))?;
     strict_round_trip::<NodeResponsePayload>(json!({
         "request_id":OP,"outcome":{"type":"result","result":{
             "type":"thread_wait","body":{"status":"waiting","head_seq":7}
@@ -83,6 +87,12 @@ fn all_ten_bridge_payloads_are_strict() -> TestResult {
         "type":"participant_state_changed","participant_id":PART,"state":"awaiting_approval",
         "approval_id":"a1","action_hint":"review","summary":"Read file","wait_kind":"permission",
         "can_respond_remotely":true
+    }))?;
+    strict_round_trip::<NodeEventPayload>(json!({
+        "type":"workflow_participant_retired","participant_id":PART,"generation":1
+    }))?;
+    strict_round_trip::<WorkflowAnswerHintPayload>(json!({
+        "question_id":"msg_00000000000000000000000000"
     }))?;
     let unknown = json!({
         "op_id":OP,"actor_id":"operator:alfa","admission_budget_ms":100,"delivery_mode":"direct_now",
@@ -200,7 +210,7 @@ fn roster_chunks_measure_real_bytes_with_the_envelope() -> TestResult {
 
 #[test]
 fn event_stream_forms_and_consumer_approval_contract() -> TestResult {
-    assert_eq!(EventKind::ALL.len(), 23);
+    assert_eq!(EventKind::ALL.len(), 24);
     for kind in EventKind::ALL {
         assert_eq!(kind.as_str().parse::<EventKind>()?, *kind);
         assert_eq!(serde_json::to_value(kind)?, kind.as_str());
@@ -403,7 +413,7 @@ fn tagged_enum_schemas_close_every_variant_and_keep_the_discriminator() -> TestR
 
     for (schema, expected_variants) in [
         (BridgeCommand::schema(), 7),
-        (NodeEventPayload::schema(), 7),
+        (NodeEventPayload::schema(), 8),
         (EventStreamFrame::schema(), 3),
     ] {
         let schema = serde_json::to_value(schema)?;
@@ -455,12 +465,22 @@ fn bridge_and_event_require_string_kinds_and_preserve_untyped_payloads() -> Test
 #[test]
 fn bridge_and_event_nested_validation_and_object_defaults() -> TestResult {
     // RunWorkflow.params and ParticipantWire.capabilities default to {} instead of null
+    let principal = "usr_00000000000000000000000000";
+    let origin = json!({
+        "hub_id": "hub_00000000000000000000000000",
+        "issued_node_id": "node_00000000000000000000000000",
+        "op_id": OP,
+        "run_id": "run_00000000000000000000000000",
+        "principal_id": principal,
+        "token_id": "tok_00000000000000000000000000",
+        "auth_tag": "ab".repeat(32),
+    });
     let cmd: CommandReqPayload = serde_json::from_value(json!({
         "op_id": OP,
-        "actor_id": "operator:alfa",
+        "actor_id": principal,
         "admission_budget_ms": 100,
         "delivery_mode": "direct_now",
-        "command": {"type": "run_workflow", "workflow_name": "deploy", "workspace_dir": "/work"}
+        "command": {"type": "run_workflow", "workflow_name": "deploy", "workspace_dir": "/work", "origin": origin}
     }))?;
     assert!(matches!(
         &cmd.command,
@@ -471,10 +491,10 @@ fn bridge_and_event_nested_validation_and_object_defaults() -> TestResult {
     // Reject non-object params on RunWorkflow and non-object capabilities on ParticipantWire
     let bad_params: CommandReqPayload = serde_json::from_value(json!({
         "op_id": OP,
-        "actor_id": "operator:alfa",
+        "actor_id": principal,
         "admission_budget_ms": 100,
         "delivery_mode": "direct_now",
-        "command": {"type": "run_workflow", "workflow_name": "deploy", "workspace_dir": "/work", "params": [1, 2]}
+        "command": {"type": "run_workflow", "workflow_name": "deploy", "workspace_dir": "/work", "origin": origin, "params": [1, 2]}
     }))?;
     assert!(BridgeFrame::encode_json(1, &bad_params).is_err());
 

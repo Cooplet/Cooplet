@@ -1,11 +1,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cooplet_protocol::{
-    ErrorCode, EventKind, MemberView, MessageId, OperationId, QuestionPayload, ServiceScope,
-    ThreadId, ThreadMemberState, ThreadPinDeleteQuery, ThreadPinDeleteResponse,
-    ThreadPinSetRequest, ThreadPinView, ThreadPostReceipt, ThreadPostRequest, ThreadPostWire,
-    ThreadReadQuery, ThreadReadResponse, ThreadRole, ThreadSummary, ThreadWaitRequest,
-    ThreadWaitResponse, ThreadWakePolicy, validate_pin_key,
+    ErrorCode, EventKind, MAX_THREAD_POST_ATTACHMENTS, MemberView, MessageId, OperationId,
+    QuestionPayload, ServiceScope, ThreadId, ThreadMemberState, ThreadPinDeleteQuery,
+    ThreadPinDeleteResponse, ThreadPinSetRequest, ThreadPinView, ThreadPostReceipt,
+    ThreadPostRequest, ThreadPostWire, ThreadReadQuery, ThreadReadResponse, ThreadRole,
+    ThreadSummary, ThreadWaitRequest, ThreadWaitResponse, ThreadWakePolicy, validate_pin_key,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
@@ -89,7 +89,7 @@ fn compose_post(
     author: MemberView,
     body: ThreadPostRequest,
 ) -> Result<ThreadPostWire, HubError> {
-    if body.attachments.len() > 64 {
+    if body.attachments.len() > MAX_THREAD_POST_ATTACHMENTS {
         return Err(HubError::invalid("A post can have at most 64 attachments."));
     }
     if body.body.trim().is_empty()

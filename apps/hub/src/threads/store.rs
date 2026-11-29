@@ -1,6 +1,6 @@
 use cooplet_protocol::{
     AggregateType, ErrorCode, EventKind, HubId, NodeId, OperationId, ServiceScope, ThreadId,
-    ThreadStatus, ThreadSummary, canonical_sha256, validate_idempotency_key,
+    ThreadStatus, ThreadSummary, WorkflowRpcReceipt, canonical_sha256, validate_idempotency_key,
 };
 use cooplet_storage::{EventNotice, StorageError, WriteError, WriteFailure, WriteOutcome};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -150,8 +150,8 @@ fn thread_scope_expiry_inner(
     if !member {
         return Ok(None);
     }
-    if caller.source_node_id().is_none()
-        && let Some(allowed) = caller.allowed_nodes()
+    if caller.is_workflow_run()
+        || (caller.source_node_id().is_none() && caller.allowed_nodes().is_some())
     {
         let mut stmt = db.prepare_cached(
             "SELECT substr(member_key,1,instr(member_key,'/')-1)
@@ -160,7 +160,7 @@ fn thread_scope_expiry_inner(
         let mut rows = stmt.query([thread_id.as_str()])?;
         while let Some(row) = rows.next()? {
             let node_id: NodeId = parse_col(row, 0)?;
-            if !allowed.contains(&node_id) {
+            if !caller.allows_node(&node_id) {
                 return Ok(None);
             }
         }
@@ -226,7 +226,7 @@ pub(super) fn board(db: &Connection, id: &ThreadId, now: i64) -> Result<ThreadSu
 #[derive(Clone)]
 pub(super) struct Operation {
     key: String,
-    kind: &'static str,
+    kind: String,
     digest: String,
     thread_id: Option<ThreadId>,
 }
@@ -241,7 +241,7 @@ impl Operation {
         validate_idempotency_key(key).map_err(|error| HubError::invalid(error.to_string()))?;
         Ok(Self {
             key: key.to_owned(),
-            kind,
+            kind: kind.into(),
             digest: canonical_sha256(&(thread_id, body))?,
             thread_id: thread_id.cloned(),
         })
@@ -258,7 +258,7 @@ impl Operation {
         };
         // Check operation key conflicts before visibility checks so leaving a
         // prior thread cannot mask a 409 operation_conflict as 404.
-        saved.check_match(self.kind, &self.digest)?;
+        saved.check_match(&self.kind, &self.digest)?;
         if saved.kind.starts_with("thread.") {
             let id = saved
                 .resource_id
@@ -280,10 +280,40 @@ impl Operation {
 
     fn invalidates_acl(&self) -> bool {
         matches!(
-            self.kind,
+            self.kind.as_str(),
             "thread.close" | "thread.member.join" | "thread.member.leave"
         )
     }
+}
+
+pub(super) fn workflow_receipt(
+    db: &Connection,
+    caller: &AuthenticatedCaller,
+    operation_key: &str,
+    kind: &str,
+    request_sha256: &str,
+    now: i64,
+) -> Result<Option<WorkflowRpcReceipt>, HubError> {
+    caller.require_scope(ServiceScope::Collaborate)?;
+    let operation = Operation {
+        key: operation_key.to_owned(),
+        kind: kind.to_owned(),
+        digest: request_sha256.to_owned(),
+        thread_id: None,
+    };
+    let receipt = match kind {
+        "thread.create" => operation
+            .replay(db, caller, now)?
+            .map(|body| WorkflowRpcReceipt::ThreadCreate { body }),
+        "thread.post" => operation
+            .replay(db, caller, now)?
+            .map(|body| WorkflowRpcReceipt::ThreadPost { body }),
+        "thread.pin.set" => operation
+            .replay(db, caller, now)?
+            .map(|body| WorkflowRpcReceipt::ThreadPinSet { body }),
+        _ => return Err(HubError::invalid("Unknown workflow thread receipt kind.")),
+    };
+    Ok(receipt)
 }
 
 pub(super) struct Mutation<'a> {
@@ -374,7 +404,7 @@ where
                             operation_id: &operation_id,
                             actor_id: write_caller.actor_id(),
                             key: &write_operation.key,
-                            kind: write_operation.kind,
+                            kind: &write_operation.kind,
                             request_sha256: &write_operation.digest,
                             target_node_id: None,
                             state: "accepted",
@@ -420,7 +450,10 @@ where
                         if operation.invalidates_acl() {
                             invalidate_acl(&state);
                         }
-                        if matches!(operation.kind, "thread.post" | "thread.member.resume") {
+                        if matches!(
+                            operation.kind.as_str(),
+                            "thread.post" | "thread.member.resume"
+                        ) {
                             super::dispatch::wake_thread(&state, thread_id).await;
                         }
                     }
@@ -433,14 +466,17 @@ where
                         invalidate_acl(&state);
                     }
                     let thread_id = operation.thread_id.clone();
-                    let kind = operation.kind;
+                    let wake = matches!(
+                        operation.kind.as_str(),
+                        "thread.post" | "thread.member.resume"
+                    );
                     let replay = verified_read(&state, &caller, move |tx, caller, now| {
                         operation.replay(tx, caller, now)
                     })
                     .await?;
                     if let Some(data) = replay {
                         if let Some(thread_id) = thread_id
-                            && matches!(kind, "thread.post" | "thread.member.resume")
+                            && wake
                         {
                             super::dispatch::wake_thread(&state, thread_id).await;
                         }

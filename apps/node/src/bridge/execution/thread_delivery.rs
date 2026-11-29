@@ -142,6 +142,7 @@ async fn receive(
         SubmitOutcome::Expired
     } else {
         slot.submit(SubmitTurnRequest {
+            purpose: crate::clients::TurnPurpose::Delivery,
             operation_key: request.delivery_id.to_string(),
             message_id: None,
             input,
@@ -502,7 +503,7 @@ mod tests {
     use cooplet_protocol::{DeliveryMode, ParticipantId, RequestId, ThreadId};
     use futures_util::future::BoxFuture;
     use serde_json::json;
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::watch;
 
     use super::*;
     use crate::{
@@ -518,6 +519,7 @@ mod tests {
         delivery::DeliveryService,
         http::Tasks,
         operations::OperationBook,
+        workflows::lifecycle::{WorkflowConfig, WorkflowService},
     };
 
     type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -582,7 +584,7 @@ mod tests {
                     process_identity: None,
                     adapter_binding: json!({}),
                 };
-                let (_tx, rx) = mpsc::channel(4);
+                let (_tx, rx) = crate::clients::adapter_event_channel(4);
                 Ok(OpenedSession {
                     native_key,
                     process_ownership: ProcessOwnership::Attached,
@@ -780,6 +782,18 @@ mod tests {
             operations.clone(),
         )?;
         let (shutdown, _) = watch::channel(false);
+        let workflows = Arc::new(WorkflowService::new(
+            open.auth.clone(),
+            reads.clone(),
+            operations.clone(),
+            agents.clone(),
+            WorkflowConfig {
+                state_dir: open.state_dir.clone(),
+                workspace_dir: open.workspace_dir.clone(),
+                endpoint: open.operator.address()?.into(),
+            },
+            shutdown.clone(),
+        ));
         let state = NodeState {
             info: open.info.clone(),
             db: db.clone(),
@@ -792,7 +806,9 @@ mod tests {
             delivery: delivery.clone(),
             bridge: Arc::new(NodeBridge::default()),
             shutdown,
+            workflows,
             tasks: Arc::new(Tasks::default()),
+            ask_watchers: Default::default(),
         };
 
         let created = agents

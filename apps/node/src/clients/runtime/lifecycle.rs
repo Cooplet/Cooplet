@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use utoipa::ToSchema;
 
 use crate::{
-    auth::{Credential, platform_io},
+    auth::{Credential, WorkflowAccess, platform_io},
     clients::{
         AdapterBinding, AdapterConfig, AgentOverrides, ClientAdapter, CoreBinding, DiscoveryReport,
         EffectiveAgentOptions, LifecycleBlock, LifecycleBlockKind, OpenPreparation, OpenedSession,
@@ -22,8 +22,13 @@ use crate::{
     config::CREDS_DIR,
     error::{NodeError, Result},
     now_ms,
-    operations::{DelegatedOperation, Operation, OperationGuard, admission_expired},
+    operations::{DelegatedOperation, Operation, OperationGuard, ReceiptLookup, admission_expired},
     storage::revoke_participant_credentials,
+    workflows::{
+        agents::{RUN_ONCE, SPAWN, verify_owned},
+        lifecycle::{WorkflowAttemptFence, interrupt_in_tx},
+        publish_operation_finished,
+    },
 };
 
 use super::{
@@ -79,6 +84,7 @@ struct OpenPlan {
     client_kind: String,
     adapter: Arc<dyn ClientAdapter>,
     effective_options: EffectiveAgentOptions,
+    supports_structured_output: bool,
     instructions: Option<String>,
     previous: Option<ParticipantRow>,
     ephemeral_for_run_id: Option<RunId>,
@@ -89,6 +95,45 @@ pub(super) type WriteResult<T> = std::result::Result<WriteOutcome<T>, WriteError
 pub(super) enum Reservation<T> {
     Replay(Value),
     New(T),
+}
+
+pub(crate) struct WorkflowOpenRequest {
+    pub create: CreateAgentRequest,
+    pub ephemeral: bool,
+    pub structured_output: bool,
+    pub fence: Option<WorkflowAttemptFence>,
+}
+
+pub(crate) enum WorkflowOpenResult {
+    Opened(AgentResponse),
+    Replay(ReceiptLookup),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkflowOpenMode {
+    Spawn,
+    RunOnce,
+    Reopen,
+}
+
+struct WorkflowOpen<'a> {
+    access: &'a WorkflowAccess,
+    mode: WorkflowOpenMode,
+    fence: Option<WorkflowAttemptFence>,
+}
+
+struct OpenEffect<'a> {
+    operation: &'a Operation,
+    guard: Option<&'a OperationGuard>,
+    workflow: Option<WorkflowOpen<'a>>,
+    admission: Option<&'a AdmissionGuard>,
+    reserved: Option<tokio::sync::oneshot::Sender<OperationId>>,
+}
+
+struct OpenAttempt {
+    key: SessionKey,
+    credential: Credential,
+    boot_id: Option<String>,
 }
 
 struct NativeOpenTimeout {
@@ -154,6 +199,160 @@ impl AgentService {
         }
         let id = ParticipantId::generate()?;
         let _mutation = self.mutation(&id)?;
+        let plan = self
+            .plan_create(id, request, ephemeral_for_run_id, admission, None)
+            .await?;
+        match self
+            .open(
+                OpenEffect {
+                    operation: &guard.operation,
+                    guard: Some(&guard),
+                    workflow: None,
+                    admission,
+                    reserved: None,
+                },
+                plan,
+            )
+            .await?
+        {
+            WorkflowOpenResult::Opened(agent) => Ok(agent),
+            WorkflowOpenResult::Replay(ReceiptLookup::Succeeded(value)) => decode(value),
+            WorkflowOpenResult::Replay(_) => Err(unknown("open_result_unconfirmed")),
+        }
+    }
+
+    pub(crate) async fn open_workflow(
+        &self,
+        access: &WorkflowAccess,
+        operation: &Operation,
+        request: WorkflowOpenRequest,
+        admission: &AdmissionGuard,
+        reserved: Option<tokio::sync::oneshot::Sender<OperationId>>,
+    ) -> Result<WorkflowOpenResult> {
+        let mode = match operation.kind {
+            SPAWN => WorkflowOpenMode::Spawn,
+            RUN_ONCE => WorkflowOpenMode::RunOnce,
+            _ => return Err(NodeError::internal("Invalid workflow open kind")),
+        };
+        let receipt = self.0.operations.lookup_state(operation).await?;
+        if !matches!(receipt, ReceiptLookup::Missing) {
+            return Ok(WorkflowOpenResult::Replay(receipt));
+        }
+        let id = ParticipantId::generate()?;
+        let _mutation = self.mutation(&id)?;
+        let run_id = access.run_id.clone();
+        let workspace = self
+            .0
+            .reads
+            .read({
+                let run_id = run_id.clone();
+                move |conn| {
+                    Ok(PathBuf::from(conn.query_row(
+                        "SELECT workspace_dir FROM workflow_runs WHERE run_id = ?1",
+                        [run_id.as_str()],
+                        |row| row.get::<_, String>(0),
+                    )?))
+                }
+            })
+            .await?;
+        let plan = self
+            .plan_create(
+                id,
+                normalized_request(request.create),
+                request.ephemeral.then_some(run_id),
+                Some(admission),
+                Some(workspace),
+            )
+            .await?;
+        if request.structured_output && !plan.supports_structured_output {
+            return Err(invalid(
+                "unsupported_output_schema",
+                "The adapter does not support structured output",
+            ));
+        }
+        self.open(
+            OpenEffect {
+                operation,
+                guard: None,
+                workflow: Some(WorkflowOpen {
+                    access,
+                    mode,
+                    fence: request.fence,
+                }),
+                admission: Some(admission),
+                reserved,
+            },
+            plan,
+        )
+        .await
+    }
+
+    pub(crate) async fn reopen_workflow_agent(
+        &self,
+        access: &WorkflowAccess,
+        operation: &Operation,
+        id: ParticipantId,
+        admission: &AdmissionGuard,
+        structured_output: bool,
+        fence: WorkflowAttemptFence,
+    ) -> Result<()> {
+        let _mutation = self.mutation(&id)?;
+        let previous = self.participant_row(&id).await?;
+        ensure_workflow_resumable(&previous, &access.run_id)?;
+        let persisted = previous.persisted(&self.0.config.state_dir)?;
+        let workspace =
+            tokio::task::spawn_blocking(move || resolve_workspace(None, &persisted.workspace_dir))
+                .await
+                .map_err(NodeError::internal)??;
+        let plan = self
+            .plan(OpenPlanInput {
+                admission: Some(admission),
+                id,
+                name: previous.name.clone(),
+                workspace,
+                template_id: previous.template_id.clone(),
+                client_kind: previous.client_kind.clone(),
+                overrides: previous.binding.core.overrides.clone(),
+                previous: Some(previous),
+                ephemeral_for_run_id: Some(access.run_id.clone()),
+            })
+            .await?;
+        if structured_output && !plan.supports_structured_output {
+            return Err(invalid(
+                "unsupported_output_schema",
+                "The adapter does not support structured output",
+            ));
+        }
+        match self
+            .open(
+                OpenEffect {
+                    operation,
+                    guard: None,
+                    workflow: Some(WorkflowOpen {
+                        access,
+                        mode: WorkflowOpenMode::Reopen,
+                        fence: Some(fence),
+                    }),
+                    admission: Some(admission),
+                    reserved: None,
+                },
+                plan,
+            )
+            .await?
+        {
+            WorkflowOpenResult::Opened(_) => Ok(()),
+            WorkflowOpenResult::Replay(_) => Err(unknown("workflow_reopen_unconfirmed")),
+        }
+    }
+
+    async fn plan_create(
+        &self,
+        id: ParticipantId,
+        request: CreateAgentRequest,
+        ephemeral_for_run_id: Option<RunId>,
+        admission: Option<&AdmissionGuard>,
+        workspace: Option<PathBuf>,
+    ) -> Result<OpenPlan> {
         let name = request.name.unwrap_or_else(|| id.to_string());
         if cooplet_protocol::validate_actor_handle(&name).is_err() {
             return Err(invalid(
@@ -167,27 +366,25 @@ impl AgentService {
                 "The participant name 'operator' is reserved for the local human operator",
             ));
         }
-        let default_workspace = self.0.config.workspace_dir.clone();
+        let default_workspace = workspace.unwrap_or_else(|| self.0.config.workspace_dir.clone());
         let requested_workspace = request.workspace_dir;
         let workspace = tokio::task::spawn_blocking(move || {
             resolve_workspace(requested_workspace, &default_workspace)
         })
         .await
         .map_err(NodeError::internal)??;
-        let plan = self
-            .plan(OpenPlanInput {
-                admission,
-                id,
-                name,
-                workspace,
-                template_id: request.template_id,
-                client_kind: request.client_kind,
-                overrides: request.overrides,
-                previous: None,
-                ephemeral_for_run_id,
-            })
-            .await?;
-        self.open(&guard, plan, admission).await
+        self.plan(OpenPlanInput {
+            admission,
+            id,
+            name,
+            workspace,
+            template_id: request.template_id,
+            client_kind: request.client_kind,
+            overrides: request.overrides,
+            previous: None,
+            ephemeral_for_run_id,
+        })
+        .await
     }
 
     pub async fn resume(&self, actor: &str, key: &str, id: ParticipantId) -> Result<AgentResponse> {
@@ -216,7 +413,23 @@ impl AgentService {
                 ephemeral_for_run_id: None,
             })
             .await?;
-        self.open(&guard, plan, None).await
+        match self
+            .open(
+                OpenEffect {
+                    operation: &guard.operation,
+                    guard: Some(&guard),
+                    workflow: None,
+                    admission: None,
+                    reserved: None,
+                },
+                plan,
+            )
+            .await?
+        {
+            WorkflowOpenResult::Opened(agent) => Ok(agent),
+            WorkflowOpenResult::Replay(ReceiptLookup::Succeeded(value)) => decode(value),
+            WorkflowOpenResult::Replay(_) => Err(unknown("open_result_unconfirmed")),
+        }
     }
 
     async fn plan(&self, input: OpenPlanInput<'_>) -> Result<OpenPlan> {
@@ -309,19 +522,17 @@ impl AgentService {
             client_kind,
             adapter,
             effective_options,
+            supports_structured_output: capabilities.supports_structured_output,
             instructions,
             previous: input.previous,
             ephemeral_for_run_id: input.ephemeral_for_run_id,
         })
     }
 
-    async fn open(
-        &self,
-        guard: &OperationGuard,
-        plan: OpenPlan,
-        admission: Option<&AdmissionGuard>,
-    ) -> Result<AgentResponse> {
-        let op = &guard.operation;
+    async fn open(&self, effect: OpenEffect<'_>, plan: OpenPlan) -> Result<WorkflowOpenResult> {
+        let op = effect.operation;
+        let admission = effect.admission;
+        let workflow = effect.workflow.as_ref();
         let generation = match &plan.previous {
             Some(previous) => previous
                 .generation
@@ -329,27 +540,28 @@ impl AgentService {
                 .ok_or_else(|| NodeError::internal("Participant generation exhausted"))?,
             None => 1,
         };
-        let key = (plan.id.clone(), generation);
-        let credential = Credential::new(
-            self.0.config.node_id.clone(),
-            plan.id.clone(),
-            self.0.config.endpoint,
-        )?;
-        let boot_id = self.0.boot.current();
+        let attempt = OpenAttempt {
+            key: (plan.id.clone(), generation),
+            credential: Credential::new(
+                self.0.config.node_id.clone(),
+                plan.id.clone(),
+                self.0.config.endpoint,
+            )?,
+            boot_id: self.0.boot.current(),
+        };
+        let key = &attempt.key;
         let reservation = self
-            .reserve_open(
-                op,
-                &plan,
-                generation,
-                credential.clone(),
-                boot_id.clone(),
-                admission.cloned(),
-            )
+            .reserve_open(op, &plan, &attempt, admission.cloned(), workflow)
             .await?;
-        if let Reservation::Replay(value) = reservation {
-            return decode(value);
+        if let Some(receipt) = reservation {
+            return Ok(WorkflowOpenResult::Replay(receipt));
         }
-        guard.mark_committed();
+        if let Some(guard) = effect.guard {
+            guard.mark_committed();
+        }
+        if let Some(reserved) = effect.reserved {
+            let _ = reserved.send(op.id.clone());
+        }
         if let Some(previous) = &plan.previous {
             let previous_key = (plan.id.clone(), previous.generation);
             unlink_credential(self.0.config.state_dir.clone(), previous_key.clone()).await;
@@ -358,24 +570,47 @@ impl AgentService {
         let previous_ownership = plan.previous.as_ref().map(|previous| previous.ownership);
         let preparation = OpenPreparation::default();
         let result = self
-            .start_open(&plan, &key, &credential, &preparation, admission)
+            .start_open(
+                &plan,
+                key,
+                &attempt.credential,
+                &preparation,
+                admission,
+                workflow
+                    .and_then(|open| open.fence.as_ref())
+                    .map(WorkflowAttemptFence::closing),
+            )
             .await;
         let (opened, mode) = match result {
             Ok(opened) => opened,
             Err(error) => {
                 return self
-                    .rollback_open(op, &key, boot_id, previous_ownership, &preparation, error)
+                    .rollback_open(
+                        op,
+                        &attempt,
+                        previous_ownership,
+                        &preparation,
+                        error,
+                        workflow,
+                    )
                     .await;
             }
         };
-        let committed = self.commit_open(op, &plan, &key, &opened).await;
+        let committed = self.commit_open(op, &plan, key, &opened, workflow).await;
         let response = match committed {
             Ok(response) => response,
-            Err(error) => match self.0.operations.lookup(op).await {
-                Ok(Some(value)) => decode(value)?,
-                _ => {
+            Err(error) => match self.confirmed_open(op, &plan, key, &opened, workflow).await {
+                Some(response) => response,
+                None => {
                     return self
-                        .rollback_open(op, &key, boot_id, previous_ownership, &preparation, error)
+                        .rollback_open(
+                            op,
+                            &attempt,
+                            previous_ownership,
+                            &preparation,
+                            error,
+                            workflow,
+                        )
                         .await;
                 }
             },
@@ -389,7 +624,7 @@ impl AgentService {
             process_ownership: ownership,
             workspace_dir: plan.workspace,
             runtime_dir: runtime_dir(&self.0.config.state_dir, &plan.id, generation),
-            process_identity: self.owned_process_identity(&key),
+            process_identity: self.owned_process_identity(key),
             adapter_binding: opened.adapter_binding,
         };
         let live = Arc::new(LiveSession::new(
@@ -398,6 +633,7 @@ impl AgentService {
             opened.capabilities,
             mode,
             self.0.queue_wakeup.get().cloned(),
+            opened.events.terminals.clone(),
         ));
         let event_stop = live.event_stop();
         let quiescing = {
@@ -418,27 +654,74 @@ impl AgentService {
             ));
             #[cfg(target_os = "linux")]
             if ownership == ProcessOwnership::Managed
-                && let Some(pidfd) = self.try_open_owned_pidfd(&key)
+                && let Some(pidfd) = self.try_open_owned_pidfd(key)
             {
-                self.0
-                    .exit_monitor
-                    .watch(Arc::downgrade(&self.0), key, live.clone(), pidfd);
+                self.0.exit_monitor.watch(
+                    Arc::downgrade(&self.0),
+                    key.clone(),
+                    live.clone(),
+                    pidfd,
+                );
             }
             live.wake_if_idle();
         }
-        Ok(response)
+        Ok(WorkflowOpenResult::Opened(response))
+    }
+
+    async fn confirmed_open(
+        &self,
+        operation: &Operation,
+        plan: &OpenPlan,
+        key: &SessionKey,
+        opened: &OpenedSession,
+        workflow: Option<&WorkflowOpen<'_>>,
+    ) -> Option<AgentResponse> {
+        if !workflow.is_some_and(|workflow| workflow.mode != WorkflowOpenMode::Spawn) {
+            return self
+                .0
+                .operations
+                .lookup(operation)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|value| decode(value).ok());
+        }
+        // Run-once and workflow reopen intentionally keep the operation
+        // pending. The saved generation and session prove their open phase.
+        let row = self.participant_row(&key.0).await.ok()?;
+        (row.generation == key.1
+            && row.native_key.as_ref() == Some(&opened.native_key)
+            && row.ownership == opened.process_ownership
+            && row.binding.core.lifecycle_block.is_none()
+            && matches!(
+                row.state,
+                ParticipantState::Idle
+                    | ParticipantState::Working
+                    | ParticipantState::AwaitingApproval
+                    | ParticipantState::Unavailable
+            )
+            && row.identity == self.owned_process_identity(key))
+        .then(|| AgentResponse {
+            operation_id: operation.id.clone(),
+            participant_id: key.0.clone(),
+            name: plan.name.clone(),
+            client_kind: plan.client_kind.clone(),
+            node_id: self.0.config.node_id.clone(),
+        })
     }
 
     async fn reserve_open(
         &self,
         operation: &Operation,
         plan: &OpenPlan,
-        generation: u64,
-        credential: Credential,
-        boot_id: Option<String>,
+        attempt: &OpenAttempt,
         admission: Option<AdmissionGuard>,
-    ) -> Result<Reservation<()>> {
+        workflow: Option<&WorkflowOpen<'_>>,
+    ) -> Result<Option<ReceiptLookup>> {
         let now = now_ms()?;
+        let generation = attempt.key.1;
+        let credential = attempt.credential.clone();
+        let boot_id = attempt.boot_id.clone();
         let id = plan.id.clone();
         let name = plan.name.clone();
         let client_kind = plan.client_kind.clone();
@@ -459,9 +742,21 @@ impl AgentService {
         let run = plan.ephemeral_for_run_id.clone();
         let auth = self.0.auth.clone();
         let op = operation.clone();
+        let access = workflow.map(|intent| intent.access.clone());
+        let mode = workflow.map(|intent| intent.mode);
         self.0.db.write(move |tx| -> WriteResult<_> {
-            if let Some(value) = op.lookup(tx)? {
-                return Ok(WriteOutcome::new(Reservation::Replay(value)));
+            if let Some(access) = &access {
+                access.require_active(tx, now_ms().map_err(NodeError::from)?)?;
+            }
+            if mode == Some(WorkflowOpenMode::Reopen) {
+                if !op.owns_pending(tx, id.as_str())? {
+                    return Err(unknown("workflow_reopen_unconfirmed").into());
+                }
+            } else {
+                let receipt = op.lookup_state(tx)?;
+                if !matches!(receipt, ReceiptLookup::Missing) {
+                    return Ok(WriteOutcome::new(Some(receipt)));
+                }
             }
             let conflicts: bool = tx.query_row(
                 ACTIVE_NAME_EXISTS_QUERY,
@@ -482,7 +777,12 @@ impl AgentService {
             };
             if let Some(previous_generation) = resume {
                 let mut previous = load_participant(tx, &id)?.ok_or_else(not_found)?;
-                ensure_resumable(&previous)?;
+                if let Some(access) = &access {
+                    verify_owned(tx, &access.run_id, &id)?;
+                    ensure_workflow_resumable(&previous, &access.run_id)?;
+                } else {
+                    ensure_resumable(&previous)?;
+                }
                 if previous.generation != previous_generation {
                     return Err(busy("generation_changed", true).into());
                 }
@@ -507,8 +807,17 @@ impl AgentService {
                 )?;
             }
             auth.insert_credential(tx, &credential, PrincipalKind::Participant, now)?;
+            let outcome = WriteOutcome::new(None);
+            if mode == Some(WorkflowOpenMode::Reopen) {
+                // A reopen advances an existing participant and pending operation.
+                // Only this reservation can have written the new generation.
+                return Ok(outcome.with_commit_witness(
+                    "SELECT 1 FROM participants WHERE participant_id = ?1 AND generation = ?2",
+                    [id.to_string().into(), i64::try_from(generation).map_err(NodeError::internal)?.into()],
+                ));
+            }
             op.reserve(tx, now, Some(id.as_str()))?;
-            Ok(WriteOutcome::new(Reservation::New(())))
+            Ok(op.confirm_reservation(outcome))
         }).await.map_err(Into::into)
     }
 
@@ -519,7 +828,11 @@ impl AgentService {
         credential: &Credential,
         preparation: &OpenPreparation,
         admission: Option<&AdmissionGuard>,
+        mut closing: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<(OpenedSession, ParticipantState)> {
+        if admission.is_some_and(AdmissionGuard::is_expired) {
+            return Err(admission_expired());
+        }
         let state_dir = self.0.config.state_dir.clone();
         let prep_key = key.clone();
         let prep_cred = credential.clone();
@@ -571,12 +884,22 @@ impl AgentService {
                 // Keep the adapter future alive until we sample what it was
                 // awaiting. Its preparation worker may have completed without
                 // returning control to the adapter before the timed-out poll.
-                let outcome = tokio::time::timeout(OPEN_REQUEST_TIMEOUT, opening.as_mut())
-                    .await
-                    .map_err(|_| NativeOpenTimeout {
-                        admission_closed: admission.is_some_and(AdmissionGuard::is_expired),
-                        awaiting_managed_preparation: preparation.awaiting_managed_preparation(),
-                    });
+                let closed = async {
+                    if let Some(closing) = &mut closing {
+                        let _ = closing.wait_for(|closed| *closed).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    () = closed => return Err(unknown("workflow_closed_during_native_open")),
+                    result = tokio::time::timeout(OPEN_REQUEST_TIMEOUT, opening.as_mut()) => result,
+                }
+                .map_err(|_| NativeOpenTimeout {
+                    admission_closed: admission.is_some_and(AdmissionGuard::is_expired),
+                    awaiting_managed_preparation: preparation.awaiting_managed_preparation(),
+                });
                 Ok(outcome)
             })
             .await;
@@ -610,6 +933,20 @@ impl AgentService {
             return Err(admission_expired());
         }
         let opened = result?;
+        if plan.ephemeral_for_run_id.is_some()
+            && opened.process_ownership != ProcessOwnership::Managed
+        {
+            let _ = tokio::time::timeout(
+                ADAPTER_READ_TIMEOUT,
+                plan.adapter
+                    .cancel_or_stop(&opened.handle, crate::clients::StopMode::StopSession),
+            )
+            .await;
+            return Err(invalid(
+                "ephemeral_requires_managed",
+                "An ephemeral workflow agent requires a managed process",
+            ));
+        }
         opened.native_key.validate(&plan.client_kind)?;
         if let Some(previous) = &plan.previous
             && previous.native_key.as_ref() != Some(&opened.native_key)
@@ -654,8 +991,9 @@ impl AgentService {
         plan: &OpenPlan,
         key: &SessionKey,
         opened: &OpenedSession,
+        workflow: Option<&WorkflowOpen<'_>>,
     ) -> Result<AgentResponse> {
-        let now = now_ms()?;
+        let now = now_ms().map_err(NodeError::from)?;
         let op = operation.clone();
         let key = key.clone();
         let native = opened.native_key.clone();
@@ -672,7 +1010,12 @@ impl AgentService {
             client_kind: plan.client_kind.clone(),
             node_id: self.0.config.node_id.clone(),
         };
+        let access = workflow.map(|intent| intent.access.clone());
+        let mode = workflow.map(|intent| intent.mode);
         self.0.operations.finalize(move |tx| -> WriteResult<_> {
+            if let Some(access) = &access {
+                access.require_active(tx, now_ms().map_err(NodeError::from)?)?;
+            }
             let conflicts: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM participants
                  WHERE client_kind = ?1 AND store_namespace = ?2 AND native_session_id = ?3 AND participant_id != ?4)",
@@ -715,7 +1058,12 @@ impl AgentService {
                     &key.0, Some(&op.actor_id), if creating { json!({}) } else { json!({"reason": "resumed"}) }, &mut events,
                 )?;
             }
-            op.succeed(tx, now, &response)?;
+            if mode.is_none() || mode == Some(WorkflowOpenMode::Spawn) {
+                op.succeed(tx, now, &response)?;
+            }
+            if mode == Some(WorkflowOpenMode::Spawn) && let Some(access) = &access {
+                events.push(publish_operation_finished(tx, &access.run_id, &op.id, now)?);
+            }
             Ok(WriteOutcome::with_events(response.clone(), events))
         }).await
     }
@@ -723,12 +1071,14 @@ impl AgentService {
     async fn rollback_open<T>(
         &self,
         operation: &Operation,
-        key: &SessionKey,
-        boot_id: Option<String>,
+        attempt: &OpenAttempt,
         previous_ownership: Option<ProcessOwnership>,
         preparation: &OpenPreparation,
         error: NodeError,
+        workflow: Option<&WorkflowOpen<'_>>,
     ) -> Result<T> {
+        let key = &attempt.key;
+        let boot_id = attempt.boot_id.clone();
         preparation.wait().await;
         let clean = if self.has_owned_process(key) {
             self.clean_owned_process(key, None).await
@@ -739,7 +1089,7 @@ impl AgentService {
         if clean {
             remove_runtime_dir(self.0.config.state_dir.clone(), key.clone()).await;
         }
-        let now = now_ms()?;
+        let now = now_ms().map_err(NodeError::from)?;
         let op = operation.clone();
         let key = key.clone();
         let identity = self.owned_process_identity(&key);
@@ -751,11 +1101,20 @@ impl AgentService {
         let code = returned.code();
         let error = Arc::new(returned);
         let saved = error.clone();
+        let mode = workflow.map(|intent| intent.mode);
+        let access = workflow.map(|intent| intent.access.clone());
+        let fence = workflow.and_then(|intent| intent.fence.clone());
         let write = self
             .0
             .operations
-            .finalize(move |tx| -> WriteResult<_> {
+            .finalize_native(workflow.is_some(), move |tx| -> WriteResult<_> {
                 let mut row = load_participant(tx, &key.0)?.ok_or_else(not_found)?;
+                if row.generation == key.1
+                    && row.binding.core.state_reason.as_deref() == Some("native_open_failed")
+                    && (row.cleanly_stopped() || row.state == ParticipantState::Unknown)
+                {
+                    return Ok(WriteOutcome::new(clean && row.native_key.is_none()));
+                }
                 if row.generation != key.1 || row.state != ParticipantState::Starting {
                     return Err(unknown("open_generation_changed").into());
                 }
@@ -779,10 +1138,25 @@ impl AgentService {
                     },
                     &mut events,
                 )?;
-                if !clean || code == ErrorCode::DeliveryUnknown {
-                    op.unknown(tx, now, Some(&saved))?;
-                } else {
-                    op.fail(tx, now, &saved)?;
+                if mode != Some(WorkflowOpenMode::Reopen)
+                    && matches!(op.lookup_state(tx)?, ReceiptLookup::Pending { .. })
+                {
+                    if !clean || code == ErrorCode::DeliveryUnknown {
+                        op.unknown(tx, now, Some(&saved))?;
+                        if let Some(access) = &access {
+                            match access.require_active(tx, now) {
+                                Ok(()) => interrupt_in_tx(tx, access, now, fence.as_ref())?,
+                                Err(error) if error.code() == ErrorCode::Unauthorized => (),
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                    } else {
+                        op.fail(tx, now, &saved)?;
+                    }
+                    if mode.is_some() {
+                        let run_id = RunId::parse(&op.actor_id).map_err(NodeError::from)?;
+                        events.push(publish_operation_finished(tx, &run_id, &op.id, now)?);
+                    }
                 }
                 Ok(WriteOutcome::with_events(
                     clean && row.native_key.is_none(),
@@ -936,6 +1310,29 @@ fn ensure_resumable(row: &ParticipantRow) -> Result<()> {
         || row.identity.is_some()
     {
         return Err(busy("session_not_stopped", false));
+    }
+    if row.native_key.is_none() {
+        return Err(invalid(
+            "missing_native_session",
+            "No saved native session is available",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_workflow_resumable(row: &ParticipantRow, run_id: &RunId) -> Result<()> {
+    if row.kind != ParticipantKind::Agent
+        || row.ownership != ProcessOwnership::Managed
+        || row.ephemeral_for_run_id.as_deref() != Some(run_id.as_str())
+        || row.state != ParticipantState::Stopped
+        || row.binding.core.state_reason.as_deref() != Some("workflow_interrupted")
+        || row.binding.core.lifecycle_block.is_some()
+        || row.identity.is_some()
+    {
+        return Err(invalid(
+            "workflow_agent_not_resumable",
+            "The workflow agent cannot be reopened",
+        ));
     }
     if row.native_key.is_none() {
         return Err(invalid(

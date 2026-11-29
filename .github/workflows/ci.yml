@@ -33,6 +33,17 @@ jobs:
           make check package=workflow-sdk
           make exec toolchain=rust network=none command='cargo clippy --workspace --all-targets --locked --offline -- -D warnings'
 
+      - name: Exercise the external workflow runtime
+        run: |
+          mkdir -p .artifacts/workflow-e2e
+          make exec package=workflow-sdk write=1 network=none command='sh -c '\''install -m 0755 "$(command -v node)" ../../.artifacts/workflow-e2e/node'\'''
+          make exec toolchain=rust write=1 network=none command='sh -ec '\''
+            cargo build --offline --locked -p cooplet-hub --bin cooplet-hub
+            export COOPLET_HUB_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/cooplet-hub"
+            export COOPLET_WORKFLOW_TEST_NODE="$PWD/.artifacts/workflow-e2e/node"
+            exec cargo test --offline --locked -p cooplet-node --test codex_process --test bridge_threads workflow_ -- --nocapture --test-threads=2
+          '\'''
+
       - name: Report source size
         if: always()
         continue-on-error: true

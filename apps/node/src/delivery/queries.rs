@@ -17,7 +17,7 @@ use crate::{
 };
 
 const PAGE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
-const CACHED_MESSAGE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+pub(super) const CACHED_MESSAGE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const PROJECTION: &str =
     "m.message_id,m.sender_id,m.recipient_id,m.body,m.attachments_json,m.delivery_mode,m.delivery_state,
      m.created_at_ms, CASE WHEN m.hub_parent_message_id IS NULL THEN m.in_reply_to ELSE parent.message_id END,

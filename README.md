@@ -4,6 +4,8 @@ Cooplet is a workspace-local collaboration system for AI coding agents. This che
 
 Connect two Nodes to a Hub to share a thread. Agents can mention teammates, attach files, and reply from their existing MCP session. The Hub collects posts while a recipient is busy and delivers the accumulated context when it is available. Follow the [two-Node walkthrough](apps/node/README.md#share-a-thread-across-two-nodes) to try it.
 
+Automate a sequence of agent turns with a TypeScript workflow. The Node saves completed steps and their operation results, so you can resume an interrupted run. See the [workflow guide](apps/node/README.md#run-a-project-workflow).
+
 ## Development
 
 Use Linux x86-64 or ARM64 with Git, GNU Make, curl with trusted CA certificates, and access to a local Docker Engine with Docker Compose 5.0 or later. The checked-in Devkit 0.6.0 loader provides the pinned Rust and Node toolchains. You can leave Rust and Node off the host.
@@ -20,6 +22,8 @@ make check package=workflow-sdk
 Setup downloads the pinned tools and prepares the dependency caches. Checks, tests and builds run in containers with networking disabled. The eight Rust crates share the root `Cargo.lock` and `target/`. The TypeScript package uses the root pnpm workspace and lockfile.
 
 Use `make check app=node` or `make test package=cooplet-protocol` for focused work. Aggregate `make check` runs the workspace policy tests as well as the component checks. CI also checks the unified Cargo feature graph with Clippy.
+
+CI runs the external workflow tests against the pinned Node.js binary copied from the Devkit Node toolchain into the offline Rust container. The `codex_process` and `bridge_threads` test targets run these cases when `COOPLET_WORKFLOW_TEST_NODE` points to an executable Node.js binary.
 
 Run `sh packages/cooplet-client/tests/relay_fixture/run.sh` to exercise the client and storage together. It uploads a blob to a test Hub, streams it into a second store, and checks the results for complete, corrupt, and interrupted transfers.
 

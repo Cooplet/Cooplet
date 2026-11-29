@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "client": "codex",
+  "title": "Rust implementer",
+  "description": "Implements requested changes and verifies them with the repository's checks."
+}

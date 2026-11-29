@@ -9,7 +9,8 @@ use std::{
 
 use cooplet_platform::{MonoClock, MonoInstant};
 use cooplet_protocol::{
-    CommandReqPayload, CommandResPayload, ErrorCode, NodeId, ThreadAckPayload, ThreadDeliverPayload,
+    CommandReqPayload, CommandResPayload, ErrorCode, MessageId, NodeId, ThreadAckPayload,
+    ThreadDeliverPayload, WorkflowAnswerHintPayload,
 };
 use futures_util::future::BoxFuture;
 use tokio::sync::{
@@ -135,6 +136,44 @@ impl LiveBridge {
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn notify_workflow_answer(&self, node_id: &NodeId, question_id: MessageId) {
+        // Use the session queue directly. Correlation and command slots are for requests
+        // with answers, whereas the Hub already committed the decision being announced.
+        let registry = self.lock();
+        let Some((_, active)) = registry.registered_ready(node_id) else {
+            return;
+        };
+        if active
+            .outbound
+            .try_send(Outbound::WorkflowAnswer(WorkflowAnswerHintPayload {
+                question_id,
+            }))
+            .is_err()
+        {
+            // A reconnect will cause the Node to read the authoritative answer. Only the
+            // session whose queue rejected the signal is closed here.
+            active.close.send_if_modified(|reason| {
+                if reason.is_some() {
+                    return false;
+                }
+                *reason = Some(CloseReason::Retry);
+                true
+            });
+        }
+    }
+
+    pub(crate) fn workflow_session_current(
+        &self,
+        node_id: &NodeId,
+        generation: u64,
+        epoch: u64,
+    ) -> bool {
+        self.lock().ready_session(node_id).is_some_and(|active| {
+            active.identity == CommandSession { generation, epoch }
+                && active.close.borrow().is_none()
+        })
     }
 
     pub(super) fn clock(&self) -> &Arc<dyn MonoClock> {
@@ -606,6 +645,7 @@ pub(super) enum Outbound {
         Box<Request<ThreadAckPayload, ThreadDeliverPayload>>,
         OwnedRwLockReadGuard<()>,
     ),
+    WorkflowAnswer(WorkflowAnswerHintPayload),
 }
 
 pub(super) struct Request<T, P> {
@@ -664,6 +704,50 @@ mod tests {
             generation: 1,
             epoch,
         }
+    }
+
+    #[tokio::test]
+    async fn workflow_answer_hint_bypasses_command_slots_and_closes_a_full_queue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bridge = LiveBridge::new(1, Arc::new(MonotonicClock));
+        let node_id = NodeId::generate()?;
+        let mut admission = bridge.admit(node_id.clone())?;
+        let (close, closed) = watch::channel(None);
+        let (outbound, mut incoming) = mpsc::channel(1);
+        let (cancel, _) = watch::channel(());
+        assert_eq!(
+            admission.register(session(7), close, outbound, cancel),
+            Ok(())
+        );
+        assert!(bridge.ready(&SessionKey {
+            node_id: node_id.clone(),
+            generation: 1,
+            epoch: 7
+        }));
+        let slots = bridge
+            .lock()
+            .ready_session(&node_id)
+            .ok_or("expected ready session")?
+            .commands
+            .clone();
+        let _commands = slots.try_acquire_many_owned(COMMAND_SLOTS)?;
+        assert!(matches!(
+            bridge.reserve(&node_id),
+            Err(ReserveError::RateLimited)
+        ));
+
+        let question_id = MessageId::generate()?;
+        bridge.notify_workflow_answer(&node_id, question_id.clone());
+        assert!(
+            matches!(incoming.try_recv(), Ok(Outbound::WorkflowAnswer(hint)) if hint.question_id == question_id)
+        );
+        assert_eq!(*closed.borrow(), None);
+        bridge.notify_workflow_answer(&node_id, question_id.clone());
+        bridge.notify_workflow_answer(&node_id, question_id);
+        assert_eq!(*closed.borrow(), Some(CloseReason::Retry));
+        drop(admission);
+        bridge.drain().await;
+        Ok(())
     }
 
     #[tokio::test]

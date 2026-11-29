@@ -377,6 +377,7 @@ pub fn event(source: &SourceId, seq: u64, kind: EventKind) -> TestResult<EventEn
         | WorkflowRunFinished
         | WorkflowStepStarted
         | WorkflowStepCompleted
+        | WorkflowOperationFinished
         | WorkflowLog => (AggregateType::WorkflowRun, RunId::generate()?.to_string()),
     };
     let actor_id = Some("fixture-actor".to_owned());

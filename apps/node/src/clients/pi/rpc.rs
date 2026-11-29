@@ -10,13 +10,13 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, BufReader},
     net::unix::pipe::{Receiver, Sender},
-    sync::{Mutex as AsyncMutex, mpsc, oneshot, watch},
+    sync::{Mutex as AsyncMutex, oneshot, watch},
     time::timeout,
 };
 
 use crate::clients::{
-    AdapterEvent, AdapterEventKind, SpawnedManagedProcess, StopOutcome, SubmitOutcome,
-    TurnFinishStatus,
+    AdapterEvent, AdapterEventKind, AdapterEventSender, AdapterEvents, SpawnedManagedProcess,
+    StopOutcome, SubmitOutcome, TurnFinishStatus, adapter_event_channel,
 };
 
 use super::turn::{NativeActivity, Turn, TurnResult};
@@ -36,7 +36,7 @@ struct Shared {
 }
 
 pub(super) struct State {
-    events: Option<mpsc::Sender<AdapterEvent>>,
+    events: Option<AdapterEventSender>,
     shutdown: watch::Sender<bool>,
     pending: Option<Pending>,
     next_command: u64,
@@ -76,9 +76,7 @@ pub(super) enum CommandError {
 }
 
 impl Session {
-    pub(super) fn new(
-        process: SpawnedManagedProcess,
-    ) -> io::Result<(Self, mpsc::Receiver<AdapterEvent>)> {
+    pub(super) fn new(process: SpawnedManagedProcess) -> io::Result<(Self, AdapterEvents)> {
         let input = Sender::from_owned_fd(required_pipe(process.stdin)?.into())?;
         let output = Receiver::from_owned_fd(required_pipe(process.stdout)?.into())?;
         let errors = Receiver::from_owned_fd(required_pipe(process.stderr)?.into())?;
@@ -89,8 +87,8 @@ impl Session {
         input: Sender,
         output: Receiver,
         mut errors: Receiver,
-    ) -> (Self, mpsc::Receiver<AdapterEvent>) {
-        let (events, event_receiver) = mpsc::channel(64);
+    ) -> (Self, AdapterEvents) {
+        let (events, event_receiver) = adapter_event_channel(64);
         let (signal, shutdown) = watch::channel(false);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -148,6 +146,7 @@ impl Session {
     pub(super) async fn submit(
         &self,
         operation_key: String,
+        purpose: crate::clients::TurnPurpose,
         message: &str,
         admission: &AdmissionGuard,
     ) -> SubmitOutcome {
@@ -162,7 +161,7 @@ impl Session {
             let Ok(id) = state.new_id() else {
                 return SubmitOutcome::Unavailable("Pi exhausted its RPC request IDs".into());
             };
-            state.turn = Some(Turn::new(id.clone(), operation_key, message));
+            state.turn = Some(Turn::new(id.clone(), operation_key, purpose, message));
             Reservation { session: self, id }
         };
 

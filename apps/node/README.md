@@ -306,3 +306,83 @@ The adapter collects streamed assistant text in its internal turn-completion
 event. ACP v1 updates have no turn ID, so text from a background task emitted
 during a later turn can be included in that event. Operators receive replies
 that the participant sends through the Cooplet MCP messaging tools.
+
+## Run a project workflow
+
+Install Node.js 22.6 or later, or Bun, on the Cooplet daemon's `PATH`. Cooplet
+uses the first supported Node.js it finds, then tries Bun. The SDK ships with
+`cooplet`, so a workflow needs no local `node_modules`.
+
+From the project root, start the daemon with `cooplet node run`. In a second
+terminal, set up TypeScript and create a workflow entry:
+
+```sh
+cooplet workflow init
+mkdir -p .cooplet/workflows/hello
+cat > .cooplet/workflows/hello/main.ts <<'TS'
+import { defineWorkflow } from "@cooplet/workflow";
+
+defineWorkflow({
+  async run(ctx) {
+    return ctx.step("hello", async () => ({ greeting: "Hello" }));
+  },
+});
+TS
+cooplet workflow run hello --params '{}'
+```
+
+If the project already uses TypeScript, check the workflow with
+`tsc --noEmit -p .cooplet/tsconfig.json` using TypeScript 5.8 or later.
+The generated configuration checks both `.ts` and `.mts` workflow files.
+Use `import type` for type-only imports. Use the actual file extension in
+relative imports, such as `./helper.ts` for a TypeScript source file. The
+runtime resolves the literal path. TypeScript can type-check a `.js` specifier
+against a `.ts` source file.
+Run `cooplet workflow init` again after moving the project to a machine with
+a different Cooplet state directory. An optional `workflow.json` can set the
+relative entry file, title, description, and timeout in seconds.
+An `input_schema` declaration produces an unsupported-schema error in v0.
+
+When `node run` reports an incompatible development database, use a fresh
+`--state-dir`. Node checks the stored schema before opening the writer.
+
+The start command prints a run ID. Use it in the following commands:
+
+```sh
+cooplet workflow status "$run_id"
+cooplet workflow cancel "$run_id"
+cooplet workflow resume "$run_id"
+```
+
+If SQLite reports an error while committing a new start or resume, Node checks
+the operation it just reserved before handing the attempt to a worker. Repeating
+the command with the same operation key returns the original receipt.
+
+Only interrupted runs with verified process cleanup can resume. Cancel stops
+the worker and its managed ephemeral agents. Resume keeps the original input
+and run ID. As it reaches each step, it looks up the saved value by key in
+SQLite and re-enters the callback if the step was unfinished. Keep step keys
+and the order of SDK effects stable. If the worker stopped before saving the
+step, the same effect returns its recorded result or throws its recorded error.
+When Cooplet cannot establish whether it submitted
+or completed an effect, it reports `delivery_unknown` and does not repeat it.
+Your own filesystem changes or calls to external services need their own
+idempotency guarantees.
+
+For agent turns, `timeout_ms` limits how long the adapter waits for a result.
+If it accepts a matching result before that deadline, the operation stays
+pending until SQLite records it. The step then receives that result even if
+the agent or the workflow worker has since exited. If the Node itself exits
+before saving the result, recovery can report `delivery_unknown`.
+
+A local workflow's `ask()` goes to the Node operator. A Hub-launched run asks
+the initiating principal's verified Hub mailbox. A workflow can run without an
+address, but an `ask()` needs one. Use the normal message answer command or
+the API of the service that owns the question.
+
+The [feature-delivery example](../../.cooplet/workflows/feature-delivery/main.ts)
+uses an enrolled Node, an accessible Hub, and Codex with structured outputs.
+Its two templates are under `.cooplet/agents/`. Pass a `task` string and,
+optionally, `max_fix_rounds` from 0 to 10. The Hub launch makes the initiating
+principal a permanent thread owner. For a local launch, supply
+`local_owner_member_key` for a permanent owner recognized by the Hub.

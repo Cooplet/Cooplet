@@ -11,9 +11,10 @@ use std::collections::BTreeSet;
 use cooplet_protocol::{
     AuthorKind, ErrorCode, EventKind, MAX_THREAD_INITIAL_MEMBERS, NodeId, NodeRpcOperation,
     NodeRpcResult, ServiceScope, ThreadCloseRequest, ThreadCreateRequest, ThreadId,
-    ThreadListQuery, ThreadListResponse, ThreadStatus, ThreadSummary,
+    ThreadListQuery, ThreadListResponse, ThreadRole, ThreadStatus, ThreadSummary,
+    WorkflowRpcReceipt, WorkflowThreadOwner,
 };
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
 use crate::{AppState, auth::AuthenticatedCaller, error::HubError, storage::sql::json_byte_len};
 
@@ -40,6 +41,16 @@ pub(crate) async fn create(
     key: &str,
     body: ThreadCreateRequest,
 ) -> Result<ThreadSummary, HubError> {
+    create_board(state, caller, key, body, None).await
+}
+
+async fn create_board(
+    state: &AppState,
+    caller: &AuthenticatedCaller,
+    key: &str,
+    body: ThreadCreateRequest,
+    workflow_owner: Option<WorkflowThreadOwner>,
+) -> Result<ThreadSummary, HubError> {
     caller.require_scope(ServiceScope::Collaborate)?;
     if caller.author_kind() == Some(AuthorKind::Agent) && !state.agents_can_create_threads {
         return Err(store::forbidden(
@@ -63,7 +74,15 @@ pub(crate) async fn create(
             "A thread can be created with at most 64 initial members.",
         ));
     }
-    let operation = store::Operation::new(key, "thread.create", None, &body)?;
+    let permanent_owner = workflow_owner
+        .as_ref()
+        .map(|owner| workflow_owner_key(caller, owner))
+        .transpose()?;
+    let operation = if caller.is_workflow_run() {
+        store::Operation::new(key, "thread.create", None, &(&body, &workflow_owner))?
+    } else {
+        store::Operation::new(key, "thread.create", None, &body)?
+    };
     store::mutate(state, caller, operation, move |ctx, _| {
         members::validate_optional_handle(body.creator_handle.as_deref())?;
         let mut keys = BTreeSet::new();
@@ -103,11 +122,49 @@ pub(crate) async fn create(
             .members
             .into_iter()
             .partition(|member| member.member_key.contains('/'));
-        for member in node_members.into_iter().chain(hub_members) {
+        let mut owner_present = false;
+        for mut member in node_members.into_iter().chain(hub_members) {
+            if permanent_owner.as_deref() == Some(member.member_key.as_str()) {
+                members::require_workflow_owner(ctx, &member.member_key)?;
+                member.role = Some(ThreadRole::Owner);
+                owner_present = true;
+            }
             members::add(ctx, &thread_id, 0, member)?;
+        }
+        if let Some(key) = permanent_owner.filter(|_| !owner_present) {
+            members::add_workflow_owner(ctx, &thread_id, key)?;
         }
         Ok((thread_id, created))
     }).await
+}
+
+pub(crate) fn workflow_receipt(
+    db: &Connection,
+    caller: &AuthenticatedCaller,
+    operation_key: &str,
+    kind: &str,
+    request_sha256: &str,
+    now: i64,
+) -> Result<Option<WorkflowRpcReceipt>, HubError> {
+    store::workflow_receipt(db, caller, operation_key, kind, request_sha256, now)
+}
+
+fn workflow_owner_key(
+    caller: &AuthenticatedCaller,
+    owner: &WorkflowThreadOwner,
+) -> Result<String, HubError> {
+    if !caller.is_workflow_run() {
+        return Err(store::forbidden(
+            "Launch ownership requires a workflow run.",
+        ));
+    }
+    if let Some(origin) = caller.workflow_origin() {
+        return Ok(origin.principal_id.to_string());
+    }
+    let WorkflowThreadOwner::Launch { local_member_key } = owner;
+    local_member_key
+        .clone()
+        .ok_or_else(|| HubError::invalid("A local workflow must name a permanent thread owner."))
 }
 
 pub(crate) async fn list(
@@ -265,6 +322,13 @@ pub(crate) async fn dispatch_rpc(
         } => Response::ThreadCreate {
             body: create(state, caller, &operation_key, body).await?,
         },
+        Request::WorkflowThreadCreate {
+            operation_key,
+            body,
+            owner,
+        } if caller.is_workflow_run() => Response::ThreadCreate {
+            body: create_board(state, caller, &operation_key, body, owner).await?,
+        },
         Request::ThreadList { query } => Response::ThreadList {
             body: list(state, caller, query).await?,
         },
@@ -281,9 +345,18 @@ pub(crate) async fn dispatch_rpc(
             thread_id,
             operation_key,
             body,
-        } => Response::ThreadPost {
-            body: post(state, caller, thread_id, &operation_key, body).await?,
-        },
+        } => {
+            if caller.is_workflow_run()
+                && (body.question.is_some() || body.answer.is_some() || body.in_reply_to.is_some())
+            {
+                return Err(HubError::invalid(
+                    "Workflow thread posts must contain plain content.",
+                ));
+            }
+            Response::ThreadPost {
+                body: post(state, caller, thread_id, &operation_key, body).await?,
+            }
+        }
         Request::ThreadRead { thread_id, query } => Response::ThreadRead {
             body: read(state, caller, thread_id, query).await?,
         },
