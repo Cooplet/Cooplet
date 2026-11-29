@@ -163,20 +163,21 @@ impl Mutation {
                         struct Agent {
                             participant_id: ParticipantId,
                             name: String,
-                            node_id: NodeId,
+                            node_id: Option<NodeId>,
                         }
                         let agent: Agent = serde_json::from_value(result?).ok()?;
-                        if *node != agent.node_id
-                            || resource
-                                .as_deref()
-                                .is_some_and(|id| id != agent.participant_id.as_str())
-                        {
-                            return None;
-                        }
-                        Some(Receipt::Agent {
+                        let valid = if hub {
+                            // The bridge omits the Node ID. The command receipt
+                            // proves the agent on the selected Node.
+                            resource.as_deref() == Some(agent.participant_id.as_str())
+                                && agent.node_id.as_ref().is_none_or(|id| id == node)
+                        } else {
+                            agent.node_id.as_ref() == Some(node)
+                        };
+                        valid.then(|| Receipt::Agent {
                             id: agent.participant_id,
                             name: agent.name,
-                            node: agent.node_id,
+                            node: node.clone(),
                         })
                     }
                     Kind::StopAgent { id } => {

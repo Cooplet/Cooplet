@@ -149,13 +149,22 @@ impl App {
                         {
                             self.retain(pending, "Cooplet outcome unknown").await?;
                         } else {
-                            if problem(&error) == Some(ErrorCode::QuestionExpired)
-                                && let Kind::Message {
-                                    answer: Some((question, _)),
-                                    ..
-                                } = &mutation.kind
+                            if let Kind::Message {
+                                target,
+                                answer: Some((question, _)),
+                                ..
+                            } = &mutation.kind
                             {
-                                self.retire_expired(question.clone()).await?;
+                                match problem(&error) {
+                                    Some(ErrorCode::QuestionExpired) => {
+                                        self.finish_question(question.clone(), Closure::Expired)
+                                            .await?
+                                    }
+                                    Some(ErrorCode::QuestionAlreadyAnswered) => {
+                                        self.reconcile_answer(target, question, &error).await?
+                                    }
+                                    _ => {}
+                                }
                             }
                             let text = rejection(&mutation.kind, &error, self.source.is_hub());
                             self.set_notice(pending, text, false, None).await?;
@@ -180,14 +189,53 @@ impl App {
         }
     }
 
-    async fn retire_expired(&self, question: MessageId) -> Result<()> {
+    async fn reconcile_answer(
+        &self,
+        target: &Target,
+        question: &MessageId,
+        error: &cooplet_client::ClientError,
+    ) -> Result<()> {
+        let existing = if let cooplet_client::ClientError::Problem(problem) = error {
+            problem
+                .extensions
+                .get("existing_answer_id")
+                .and_then(|id| id.as_str())
+                .and_then(|id| MessageId::parse(id).ok())
+        } else {
+            None
+        };
+        let mut closure = Closure::AnsweredElsewhere {
+            id: existing.clone(),
+        };
+        if let Some(id) = existing
+            && let Ok(Ok(Some(answer))) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.source.existing_answer(target, question, &id),
+            )
+            .await
+        {
+            closure = Closure::Answered { id, answer };
+        }
+        self.finish_question(question.clone(), closure).await
+    }
+
+    async fn finish_question(&self, question: MessageId, closure: Closure) -> Result<()> {
         let _effects = self.effects.lock().await;
         self.store
             .tx(move |tx| {
                 if let Some(mut card) = store::card(tx, CardKey::Question(question))?
                     && card.closed.is_none()
                 {
-                    card.closed = Some(Closure::Expired);
+                    let closure = if let Closure::Answered { id, answer } = &closure
+                        && answer.validate_against(&card.question).is_err()
+                    {
+                        Closure::AnsweredElsewhere {
+                            id: Some(id.clone()),
+                        }
+                    } else {
+                        closure
+                    };
+                    card.closed = Some(closure);
                     card.ui_dirty = true;
                     store::save_card(tx, &card)?;
                 }
@@ -571,6 +619,9 @@ fn prune_state(state: &mut BotState, now: i64) {
     state
         .retained_unknowns
         .retain(|update| update.created_ms.saturating_add(store::RETENTION_MS) > now);
+    state
+        .acknowledged_approvals
+        .retain(|_, effect| effect.created_ms.saturating_add(store::RETENTION_MS) > now);
     state
         .runs
         .retain(|_, route| route.created_ms.saturating_add(store::RETENTION_MS) > now);

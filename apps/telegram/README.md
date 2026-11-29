@@ -71,6 +71,7 @@ to the same Node.
 
 Quote names or paths containing spaces. Reply to any chunk of a Cooplet message
 to use its original conversation, including after switching the selected target.
+Make the reply in the original chat and topic.
 A Hub thread must be visible and selected or bound for its posts to appear.
 Posting to the thread still requires the appropriate membership.
 

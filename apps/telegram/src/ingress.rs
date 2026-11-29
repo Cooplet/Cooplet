@@ -110,6 +110,20 @@ impl App {
             return self.complete(id).await;
         }
 
+        if msg.external_reply.is_some() {
+            if state.chat.is_none() || state.blocked {
+                return self.complete(id).await;
+            }
+            return self
+                .notice(
+                    id,
+                    chat,
+                    topic,
+                    "This reply refers to a different chat or topic.",
+                )
+                .await;
+        }
+
         let text = msg
             .context
             .text
@@ -235,11 +249,16 @@ impl App {
                             }
                         }
                         [sequence] => {
-                            acknowledged = egress::acknowledge(tx, &mut cursor, sequence)?
+                            acknowledged =
+                                egress::acknowledge(tx, &mut state, &mut cursor, sequence)?
                         }
                         [kind, part] if kind == "snapshot" => {
-                            acknowledged =
-                                egress::acknowledge(tx, &mut cursor, &format!("snapshot {part}"))?
+                            acknowledged = egress::acknowledge(
+                                tx,
+                                &mut state,
+                                &mut cursor,
+                                &format!("snapshot {part}"),
+                            )?
                         }
                         _ => {}
                     }
@@ -561,7 +580,16 @@ impl App {
             return self.complete(update).await;
         };
         if let Some(notice) = closed_notice(&card) {
-            return self.notice(update, card.chat, card.topic, notice).await;
+            let (chat, topic) = (card.chat, card.topic);
+            if card.closed.is_some() && card.ui_unknown && card.question.mode != QuestionMode::Text
+            {
+                card.ui_dirty = true;
+                self.store.tx(move |tx| store::save_card(tx, &card)).await?;
+                self.refresh_cards
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.changed.notify_one();
+            }
+            return self.notice(update, chat, topic, notice).await;
         }
         let index = action
             .parse::<usize>()
@@ -767,7 +795,9 @@ const SATURATED: &str =
 
 fn closed_notice(card: &Card) -> Option<&'static str> {
     match card.closed {
-        Some(Closure::Answered { .. }) => Some("This question has already been answered."),
+        Some(Closure::Answered { .. } | Closure::AnsweredElsewhere { .. }) => {
+            Some("This question has already been answered.")
+        }
         Some(Closure::Stale) => {
             Some("This question is stale. Check Cooplet for the current state.")
         }

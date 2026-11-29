@@ -1,10 +1,13 @@
 use std::{collections::BTreeMap, net::SocketAddrV4, time::Duration};
 
-use cooplet_client::{BearerToken, ClientConfig, ClientError, CoopletClient, Destination};
+use cooplet_client::{
+    BearerToken, ClientConfig, ClientError, CoopletClient, Destination, api_path,
+};
 use cooplet_platform::PrivateFs;
 use cooplet_protocol::{
-    InfoResponse, NodeId, ParticipantId, ParticipantKind, ParticipantState, PrincipalKind,
-    ServiceScope, SourceId, ThreadId, ThreadStatus, WhoamiResponse,
+    AnswerPayload, InfoResponse, MessageId, NodeId, ParticipantId, ParticipantKind,
+    ParticipantState, PrincipalKind, ServiceScope, SourceId, ThreadId, ThreadReadResponse,
+    ThreadStatus, ThreadSummary, WhoamiResponse,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
@@ -180,6 +183,52 @@ impl Source {
             threads,
             manage,
         })
+    }
+
+    pub async fn existing_answer(
+        &self,
+        target: &Target,
+        question: &MessageId,
+        answer: &MessageId,
+    ) -> Result<Option<AnswerPayload>> {
+        if let Target::Thread { id } = target {
+            let path = api_path(&["threads", id.as_str()])?;
+            let thread: ThreadSummary = self.client.get_json(&path, &[]).await?;
+            let path = api_path(&["threads", id.as_str(), "posts"])?;
+            // The answer normally sits at the head when a second responder
+            // loses the race. The EventBus also supplies the exact answer.
+            let query = [
+                (
+                    "since_seq",
+                    thread
+                        .head_seq
+                        .saturating_sub(100)
+                        .max(thread.floor_seq)
+                        .to_string(),
+                ),
+                ("limit", "100".to_owned()),
+            ];
+            let page: ThreadReadResponse = self.client.get_json(&path, &query).await?;
+            return Ok(page
+                .posts
+                .into_iter()
+                .find(|post| {
+                    post.post_id == *answer && post.in_reply_to_post_id.as_ref() == Some(question)
+                })
+                .and_then(|post| post.answer));
+        }
+
+        #[derive(Deserialize)]
+        struct AnswerMessage {
+            message_id: MessageId,
+            in_reply_to: Option<MessageId>,
+            answer: Option<AnswerPayload>,
+        }
+        let path = api_path(&["messages", answer.as_str()])?;
+        let message: AnswerMessage = self.client.get_json(&path, &[]).await?;
+        Ok(message.answer.filter(|_| {
+            message.message_id == *answer && message.in_reply_to.as_ref() == Some(question)
+        }))
     }
 
     async fn pages<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {

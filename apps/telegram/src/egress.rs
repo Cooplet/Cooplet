@@ -12,10 +12,10 @@ use crate::{
     media, questions,
     source::{Catalog, Target},
     store::{
-        self, Approval, Card, CardKey, Closure, Cursor, Delivery, DeliveryKind, Mapped, Phase,
-        Route,
+        self, Approval, ApprovalEffect, BotState, Card, CardKey, Closure, Cursor, Delivery,
+        DeliveryKind, Mapped, Phase, Route,
     },
-    text::{MESSAGE_LIMIT, truncate},
+    text::{MESSAGE_LIMIT, conversation_prefix, truncate},
 };
 
 pub use plan::Action;
@@ -70,18 +70,14 @@ impl App {
                     self.changed.notified().await;
                     continue;
                 }
-                let catalog = match self.source.catalog().await {
-                    Ok(catalog) => catalog,
-                    Err(_) => {
-                        connection = None;
-                        backoff.wait().await;
-                        continue;
-                    }
-                };
-                match self.dispatch(chat, pending, &catalog).await? {
+                match self.dispatch(chat, pending).await? {
                     Step::Ready => backoff.reset(),
                     Step::Delay(delay) => tokio::time::sleep(delay).await,
                     Step::Retry => backoff.wait().await,
+                    Step::SourceUnavailable => {
+                        connection = None;
+                        backoff.wait().await;
+                    }
                 }
                 continue;
             }
@@ -220,11 +216,17 @@ impl App {
             .await
     }
 
-    async fn dispatch(&self, chat: i64, work: Delivery, catalog: &Catalog) -> Result<Step> {
+    async fn dispatch(&self, chat: i64, work: Delivery) -> Result<Step> {
         let _effects = self.effects.lock().await;
         if self.store.tx(|tx| Ok(store::bot(tx)?.blocked)).await? {
             return Ok(Step::Ready);
         }
+        // A ready item can wait behind an ingress effect. Read the current
+        // grants after entering the effect section before publishing it.
+        let Ok(catalog) = self.source.catalog().await else {
+            return Ok(Step::SourceUnavailable);
+        };
+        let catalog = &catalog;
         let actions = match &work.kind {
             DeliveryKind::Event { actions, .. }
             | DeliveryKind::Snapshot {
@@ -238,7 +240,16 @@ impl App {
             } => {
                 let (cards, old_approvals) = self
                     .store
-                    .tx(move |tx| Ok((store::cards(tx)?, store::approval_targets(tx, chat)?)))
+                    .tx(move |tx| {
+                        let mut targets = store::approval_targets(tx, chat)?;
+                        let state = store::bot(tx)?;
+                        for effect in state.acknowledged_approvals.into_values() {
+                            if !targets.contains(&effect.target) {
+                                targets.push(effect.target);
+                            }
+                        }
+                        Ok((store::cards(tx)?, targets))
+                    })
                     .await?;
                 let actions = plan::snapshot(catalog, cards, old_approvals, *stale);
                 let visible: Vec<_> = catalog
@@ -416,7 +427,10 @@ impl App {
                 self.phase(Phase::InFlight).await?;
                 self.bot.send_text(&request, topic).await
             }
-            Part::Text(text) => {
+            Part::Text(mut text) => {
+                if topic == 0 && !general {
+                    text.insert_str(0, &conversation_prefix(&label));
+                }
                 self.phase(Phase::InFlight).await?;
                 self.bot
                     .send_text(&SendText::new(chat, topic, &text), topic)
@@ -520,6 +534,17 @@ impl App {
                 let Some(mut card) = store::card(tx, CardKey::Question(question))? else {
                     return Ok(None);
                 };
+                if let (
+                    Some(Closure::AnsweredElsewhere { id: expected }),
+                    Closure::Answered { id, .. },
+                ) = (&card.closed, &closure)
+                    && expected.as_ref().is_none_or(|expected| expected == id)
+                {
+                    card.closed = Some(closure);
+                    card.ui_dirty |= card.question.mode != QuestionMode::Text;
+                    store::save_card(tx, &card)?;
+                    return Ok(card.ui_dirty.then_some(card));
+                }
                 if card.closed.is_some() && !card.ui_dirty {
                     return Ok(None);
                 }
@@ -596,14 +621,21 @@ impl App {
         address: String,
     ) -> Result<Step> {
         let lookup = target.clone();
-        let mapped = self
+        let (mapped, acknowledged) = self
             .store
-            .tx(move |tx| store::approvals(tx, chat, &lookup))
+            .tx(move |tx| {
+                let state = store::bot(tx)?;
+                let acknowledged = state.acknowledged_approvals.get(&lookup.key()).cloned();
+                Ok((store::approvals(tx, chat, &lookup)?, acknowledged))
+            })
             .await?;
         let participant = catalog.participant(&target).filter(|p| {
             catalog.selectable(&target) && p.state == ParticipantState::AwaitingApproval
         });
         let Some(participant) = participant else {
+            if acknowledged.is_some() {
+                self.forget_acknowledged(&target).await?;
+            }
             if let Some(mapped) = mapped
                 .into_iter()
                 .next()
@@ -646,6 +678,12 @@ impl App {
             text: text.clone(),
             remote,
         };
+        if let Some(acknowledged) = acknowledged {
+            if acknowledged.matches(&approval) {
+                return self.next().await;
+            }
+            self.forget_acknowledged(&target).await?;
+        }
         if let Some(old) = mapped.iter().find(|m| {
             m.route
                 .approval
@@ -683,7 +721,23 @@ impl App {
         };
         let mut request = SendText::new(chat, topic, &text);
         request.reply_markup = Some(approval_markup(&approval));
-        self.phase(Phase::InFlight).await?;
+        let effect = ApprovalEffect {
+            target: target.clone(),
+            approval: approval.clone(),
+            created_ms: store::now_ms(),
+        };
+        self.store
+            .tx(move |tx| {
+                let mut cursor = store::cursor(tx)?;
+                let work = cursor
+                    .pending
+                    .as_mut()
+                    .ok_or("Telegram delivery disappeared")?;
+                work.phase = Phase::InFlight;
+                work.approval_in_flight = Some(effect);
+                store::save_cursor(tx, &cursor)
+            })
+            .await?;
         match self.bot.send_text(&request, topic).await {
             Ok(message) => {
                 self.record(
@@ -701,6 +755,17 @@ impl App {
             }
             Err(error) => self.handle_send_failure(chat, topic, error).await,
         }
+    }
+
+    async fn forget_acknowledged(&self, target: &Target) -> Result<()> {
+        let key = target.key();
+        self.store
+            .tx(move |tx| {
+                let mut state = store::bot(tx)?;
+                state.acknowledged_approvals.remove(&key);
+                store::save_bot(tx, &state)
+            })
+            .await
     }
 
     async fn edit_approval(
@@ -766,7 +831,7 @@ impl App {
                         store::delete_topic(tx, chat, topic)?;
                         let mut cursor = store::cursor(tx)?;
                         if let Some(work) = &mut cursor.pending {
-                            work.phase = Phase::Ready;
+                            work.ready();
                         }
                         store::save_cursor(tx, &cursor)
                     })
@@ -787,7 +852,11 @@ impl App {
             .tx(move |tx| {
                 let mut cursor = store::cursor(tx)?;
                 if let Some(work) = &mut cursor.pending {
-                    work.phase = phase;
+                    if phase == Phase::Ready {
+                        work.ready();
+                    } else {
+                        work.phase = phase;
+                    }
                 }
                 store::save_cursor(tx, &cursor)
             })
@@ -825,7 +894,7 @@ impl App {
                 }
                 store::record_message(tx, chat, message, topic, event_seq, work.position, &route)?;
                 work.position += 1;
-                work.phase = Phase::Ready;
+                work.ready();
                 store::save_cursor(tx, &cursor)
             })
             .await?;
@@ -835,6 +904,7 @@ impl App {
 
 enum Step {
     Ready,
+    SourceUnavailable,
     Retry,
     Delay(Duration),
 }
@@ -868,6 +938,7 @@ pub fn set_snapshot(cursor: &mut Cursor, head: u64, stale: bool, actions: Option
 
 pub fn acknowledge(
     conn: &rusqlite::Connection,
+    state: &mut BotState,
     cursor: &mut Cursor,
     address: &str,
 ) -> Result<bool> {
@@ -876,6 +947,11 @@ pub fn acknowledge(
     };
     if pending.phase != Phase::Unknown || pending.address() != address {
         return Ok(false);
+    }
+    if let Some(effect) = pending.approval_in_flight.take() {
+        state
+            .acknowledged_approvals
+            .insert(effect.target.key(), effect);
     }
     let actions = match &pending.kind {
         DeliveryKind::Event { actions, .. }
@@ -897,7 +973,7 @@ pub fn acknowledge(
         DeliveryKind::Event { .. } => finish(cursor),
         DeliveryKind::Snapshot { .. } => {
             pending.position += 1;
-            pending.phase = Phase::Ready;
+            pending.ready();
         }
     }
     Ok(true)
@@ -919,7 +995,7 @@ fn next(conn: &rusqlite::Connection) -> Result<()> {
         .as_mut()
         .ok_or("Telegram delivery disappeared")?;
     work.position += 1;
-    work.phase = Phase::Ready;
+    work.ready();
     store::save_cursor(conn, &cursor)
 }
 

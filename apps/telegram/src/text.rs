@@ -20,16 +20,27 @@ pub fn truncate(text: &str, limit: usize) -> String {
     format!("{head}…")
 }
 
-pub fn chunks(mut text: &str, prefix: &str) -> Vec<String> {
-    let prefix = truncate(prefix, TOPIC_LIMIT);
-    let budget = MESSAGE_LIMIT - prefix.encode_utf16().count();
+pub fn split(mut text: &str, budget: usize) -> Vec<&str> {
     let mut parts = Vec::new();
     while !text.is_empty() {
         let (head, tail) = text.split_at(split_point(text, budget));
-        parts.push(format!("{prefix}{head}"));
+        parts.push(head);
         text = tail;
     }
     parts
+}
+
+pub fn chunks(text: &str, prefix: &str) -> Vec<String> {
+    let prefix = truncate(prefix, TOPIC_LIMIT);
+    let budget = MESSAGE_LIMIT - prefix.encode_utf16().count();
+    split(text, budget)
+        .into_iter()
+        .map(|part| format!("{prefix}{part}"))
+        .collect()
+}
+
+pub fn conversation_prefix(label: &str) -> String {
+    format!("[{}] ", truncate(label, TOPIC_LIMIT - 3))
 }
 
 #[cfg(test)]

@@ -24,9 +24,16 @@ pub struct App {
 
 impl App {
     pub async fn run(&self) -> Result<()> {
+        let topics_mode = self.me.has_topics_enabled;
         self.store
-            .tx(|tx| {
+            .tx(move |tx| {
                 store::recover_topics(tx)?;
+                let mut state = store::bot(tx)?;
+                if state.topics_mode != Some(topics_mode) {
+                    state.topics_mode = Some(topics_mode);
+                    store::forget_topic_ids(tx)?;
+                    store::save_bot(tx, &state)?;
+                }
                 let mut cursor = store::cursor(tx)?;
                 if let Some(pending) = &mut cursor.pending
                     && pending.phase == store::Phase::InFlight

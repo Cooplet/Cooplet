@@ -9,7 +9,7 @@ use crate::{
     app::App,
     source::{Catalog, Target},
     store::{self, CardKey, Closure, Store},
-    text::chunks,
+    text::{self, MESSAGE_LIMIT},
 };
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -136,7 +136,7 @@ impl App {
                     question: message.question,
                     answer: message.answer,
                 }
-                .actions(&self.store, self.me.has_topics_enabled)
+                .actions(&self.store)
                 .await
             }
             EventKind::ThreadPostCreated if self.source.is_hub() => {
@@ -164,7 +164,7 @@ impl App {
                     question: post.question,
                     answer: post.answer,
                 }
-                .actions(&self.store, self.me.has_topics_enabled)
+                .actions(&self.store)
                 .await
             }
             EventKind::ParticipantStateChanged
@@ -238,12 +238,14 @@ struct Publication {
 }
 
 impl Publication {
-    async fn actions(self, store: &Store, topics: bool) -> Result<Vec<Action>> {
+    async fn actions(self, store: &Store) -> Result<Vec<Action>> {
         let mut actions = Vec::new();
-        let prefix = if !topics && !self.general {
-            format!("[{}] ", self.label)
+        let reserved = if self.general {
+            0
         } else {
-            String::new()
+            text::conversation_prefix(&self.label)
+                .encode_utf16()
+                .count()
         };
         let mut body = self.body;
         if let (Some(parent), Some(answer)) = (self.parent, self.answer) {
@@ -289,7 +291,11 @@ impl Publication {
             parts.push(Part::Question(question));
         }
         if !body.trim().is_empty() {
-            parts.extend(chunks(&body, &prefix).into_iter().map(Part::Text));
+            parts.extend(
+                text::split(&body, MESSAGE_LIMIT - reserved)
+                    .into_iter()
+                    .map(|part| Part::Text(part.to_owned())),
+            );
         }
         parts.extend(self.attachments.into_iter().map(Part::File));
         actions.extend(parts.into_iter().map(|part| Action::Publish {

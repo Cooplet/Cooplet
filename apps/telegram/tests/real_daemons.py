@@ -366,6 +366,20 @@ def terminal(node, run, state):
     return row if row["state"] == state else None
 
 
+def hub_agents(remote, owner, node):
+    mark = remote.marker()
+    remote.command("/new agy hub-agent")
+    remote.find("sendMessage", lambda data: data["text"] == "Agent hub-agent started.", after=mark)
+    participant = until(lambda: next((p for p in owner("/v1/participants")["items"]
+                                      if p["name"] == "hub-agent"), None), "new Hub agent in roster")
+    remote.command("Sent to auto-selected Hub agent")
+    received = until(lambda: next((row for row in node("/v1/messages")["items"]
+                                   if row["body"] == "Sent to auto-selected Hub agent"), None),
+                     "Hub message to automatically selected agent")
+    assert received["recipient_id"] == participant["participant_id"]
+    print("Hub /new consumes the bridge receipt and selects the created agent", flush=True)
+
+
 def thread_cases(remote, owner, peer, peer_actor, topics):
     thread = owner("/v1/threads", {"title": "Telegram topic"})["thread_id"]
     owner(f"/v1/threads/{thread}/members/join", {"member_key": peer_actor})
@@ -395,6 +409,14 @@ def thread_cases(remote, owner, peer, peer_actor, topics):
     reply = until(lambda: telegram_post("Reply to middle chunk"), "Cooplet reply to any chunk")
     assert reply["in_reply_to_post_id"] == parent
     assert "answer" not in reply
+    external = {"origin": {"type": "user", "date": 1,
+                           "sender_user": {"id": OWNER, "is_bot": False, "first_name": "Fixture"}}}
+    for payload in ("Reply from elsewhere", "/new agy foreign-reply"):
+        mark = remote.marker()
+        remote.command(payload, topic=topic_id, external_reply=external)
+        remote.find("sendMessage", lambda data: "different chat or topic" in data["text"], after=mark)
+    assert not telegram_post("Reply from elsewhere")
+    assert not any(p["name"] == "foreign-reply" for p in owner("/v1/participants")["items"])
     print("Thread delivery and reply to a middle chunk", flush=True)
 
     mark = remote.marker()
@@ -737,6 +759,7 @@ def main():
                     return json.loads(result)["resource_id"]
 
                 run_cases(remote, node, launch_hub)
+                hub_agents(remote, owner, node)
                 endpoint = thread_cases(remote, owner, peer, peer_actor["principal_id"], topics=True)
                 media_cases(remote, owner, peer, endpoint)
 

@@ -21,6 +21,8 @@ SECOND = "part_" + "0" * 25 + "4"
 THIRD = "part_" + "0" * 25 + "5"
 OPERATION = "op_" + "0" * 25 + "1"
 BOUNDARY = 9
+ANSWER_ID = "msg_" + "0" * 25 + "7"
+HUB = "hub_" + "0" * 25 + "1"
 
 
 class NodeFixture(http.server.ThreadingHTTPServer):
@@ -32,6 +34,8 @@ class NodeFixture(http.server.ThreadingHTTPServer):
         self.condition = threading.Condition()
         self.fail_stream = None
         self.last_seq = BOUNDARY
+        self.answer_for = None
+        self.answer_reads = 0
         self.agents = {
             FIRST: participant(FIRST, "first", "opaque-first-" * 7),
             SECOND: participant(SECOND, "second", "opaque-second-" * 7),
@@ -98,6 +102,10 @@ class NodeHandler(http.server.BaseHTTPRequestHandler):
         elif url.path == "/v1/participants":
             with fixture.condition:
                 self.json({"items": list(fixture.agents.values())})
+        elif url.path == f"/v1/messages/{ANSWER_ID}" and fixture.answer_for:
+            fixture.answer_reads += 1
+            self.json({"message_id": ANSWER_ID, "in_reply_to": fixture.answer_for,
+                       "answer": {"selected_option_ids": ["a"]}})
         elif url.path == "/v1/events":
             self.json({"items": [], "oldest_available_seq": 1, "latest_seq": fixture.last_seq,
                        "next_seq": fixture.last_seq, "has_more": False})
@@ -146,6 +154,15 @@ class NodeHandler(http.server.BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         key = self.headers["Idempotency-Key"]
         assert key
+        if self.path == "/v1/messages" and payload.get("answer") and fixture.answer_for:
+            assert payload["in_reply_to"] == fixture.answer_for
+            fixture.posts.append((self.path, payload))
+            self.json({"type": "https://cooplet.dev/problems/question-already-answered",
+                       "title": "Question already answered", "detail": "A winner exists.",
+                       "status": 409, "code": "question_already_answered", "retryable": False,
+                       "extensions": {"existing_answer_id": ANSWER_ID}},
+                      409, "application/problem+json")
+            return
         with fixture.condition:
             existing = fixture.replies.get(key)
             if existing:
@@ -194,6 +211,173 @@ def text(remote, fragment, after=0):
     return remote.find("sendMessage", lambda data: fragment in data["text"], after=after)
 
 
+def question_races(remote, fixture):
+    options = [{"id": "a", "label": "Stable"}, {"id": "b", "label": "Next"}]
+    mark = remote.marker()
+    question = fixture.dm("", question={"mode": "multi", "prompt": "Toggle before terminal", "options": options})
+    request, card = text(remote, "Toggle before terminal", after=mark)
+    button = request["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    remote.faults["editMessageText"] = ("drop",)
+    remote.button(card, button)
+    _, edit = remote.find("editMessageText", lambda data: data["message_id"] == card["message_id"], after=mark)
+    assert edit is None
+    fixture.next_event("question.answered", "message", question, {
+        "question_message_id": question, "answer_message_id": ANSWER_ID, "answered_by": OWNER,
+        "answer": {"selected_option_ids": ["a"]},
+    })
+
+    def terminal(data):
+        return data["message_id"] == card["message_id"] and data["reply_markup"] == {"inline_keyboard": []}
+
+    remote.find("editMessageText", terminal, after=mark)
+    mark = remote.marker()
+    remote.button(card, button)
+    text(remote, "This question has already been answered.", after=mark)
+    remote.find("editMessageText", terminal, after=mark)
+    print("Stale button reasserts terminal UI after an ambiguous Multi edit", flush=True)
+
+    mark = remote.marker()
+    fixture.answer_for = fixture.dm("", question={"mode": "single", "prompt": "Already answered elsewhere",
+                                                   "options": options})
+    request, card = text(remote, "Already answered elsewhere", after=mark)
+    button = request["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    remote.faults["sendMessage"] = lambda call: ("drop",) if "Pause unrelated delivery" in call["text"] else None
+    fixture.dm("Pause unrelated delivery")
+    text(remote, "Pause unrelated delivery", after=mark)
+    remote.command("/status")
+    status, _ = text(remote, "Telegram delivery outcome unknown", after=mark)
+    sequence = re.search(r"unknown for (\d+)", status["text"]).group(1)
+    for _ in range(2):
+        mark = remote.marker()
+        remote.button(card, button)
+        text(remote, "already been answered", after=mark)
+    assert len([payload for path, payload in fixture.posts if path == "/v1/messages" and "answer" in payload]) == 1
+    assert fixture.answer_reads == 1
+    remote.command(f"/status ack {sequence}")
+    answer, _ = remote.find("editMessageText", terminal, after=mark)
+    assert answer["text"] == "✓ Answer: Stable"
+    print("A confirmed 409 reads the winning answer and blocks further answer POSTs while egress is paused", flush=True)
+
+
+def connect_node(root, fixture, remote, binary, token):
+    operator = root / "operator.json"
+    private_write(operator, json.dumps({"node_id": NODE, "participant_id": OWNER,
+                                         "token": "fixture-operator", "endpoint": fixture.endpoint}))
+    return bot_args(binary, root / "adapter", remote, token, [
+        "node", "--operator-credential", operator, "--workspace-dir", "/fixture",
+    ])
+
+
+def read_cursor(root):
+    path = root / "adapter/telegram.sqlite3"
+    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        return db.execute("SELECT last_seq, snapshot_id, pending_json FROM event_cursor").fetchone()
+
+
+def mode_change(root, binary, token):
+    root.mkdir(mode=0o700)
+    with node() as fixture, bot_api(topics=True) as remote:
+        fixture.agents = {FIRST: participant(FIRST, "first")}
+        command = connect_node(root, fixture, remote, binary, token)
+        with daemon(command, root / "topics-first.log"):
+            remote.command("/start")
+            text(remote, "Connected.")
+            fixture.dm("First private topic")
+            first, _ = text(remote, "First private topic")
+            assert first["message_thread_id"] > 0
+            until(lambda: read_cursor(root)[0] == fixture.last_seq, "original topic checkpoint")
+        remote.topics = False
+        with daemon(command, root / "single.log"):
+            fixture.dm("Single chat during mode change")
+            single, _ = text(remote, "Single chat during mode change")
+            assert single["text"].startswith("[first] ")
+            assert "message_thread_id" not in single
+            until(lambda: read_cursor(root)[0] == fixture.last_seq, "single-chat checkpoint")
+        remote.topics = True
+        mark = remote.marker()
+        with daemon(command, root / "topics-again.log"):
+            fixture.dm("Private topic after toggling back")
+            _, new = remote.find("createForumTopic", after=mark)
+            restored, _ = text(remote, "Private topic after toggling back", after=mark)
+            assert restored["message_thread_id"] == new["message_thread_id"] != first["message_thread_id"]
+        print("Mode changes preserve interest and start a fresh private topic", flush=True)
+
+
+class HubHandler(NodeHandler):
+    def end_headers(self):
+        self.send_header("X-Cooplet-Hub", HUB)
+        super().end_headers()
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/v1/info":
+            self.json({"hub_id": HUB, "display_name": "Hub fixture", "protocol_version": 1})
+            return
+        assert self.headers["X-Cooplet-Hub"] == HUB
+        if self.server.revoked:
+            self.server.revocation_checks += 1
+            self.json({"type": "https://cooplet.dev/problems/unauthorized", "title": "Unauthorized",
+                       "code": "unauthorized", "status": 401, "detail": "Revoked", "retryable": False},
+                      401, "application/problem+json")
+            return
+        if path == "/v1/whoami":
+            self.json({"actor_id": OWNER, "participant_id": OWNER, "principal_kind": "human_member",
+                       "name": "Scoped human member", "scopes": ["collaborate"]})
+        elif path == "/v1/nodes":
+            self.json({"items": [{"node_id": NODE, "display_name": "Main", "status": "online"}]})
+        elif path == "/v1/threads":
+            self.json({"items": []})
+        else:
+            if path == "/v1/events/stream":
+                self.server.stream.set()
+            super().do_GET()
+
+
+def revoked_while_waiting(root, binary, token):
+    root.mkdir(mode=0o700)
+    with node() as fixture, bot_api(topics=False) as remote:
+        fixture.revoked = False
+        fixture.revocation_checks = 0
+        fixture.stream = threading.Event()
+        fixture.agents = {FIRST: dict(participant(FIRST, "first"), node_id=NODE)}
+        fixture.RequestHandlerClass = HubHandler
+        bearer = root / "bearer"
+        private_write(bearer, "fixture-operator")
+        command = bot_args(binary, root / "adapter", remote, token, [
+            "hub", "--endpoint", fixture.endpoint, "--hub-id", HUB, "--bearer-file", bearer,
+        ])
+        entered = threading.Event()
+        release = threading.Event()
+
+        def delay_status(data):
+            if data["text"].startswith("Source: "):
+                entered.set()
+                assert release.wait(10)
+            return None
+
+        with daemon(command, root / "app.log"):
+            remote.command("/start")
+            text(remote, "Connected.")
+            assert fixture.stream.wait(10)
+            remote.faults["sendMessage"] = delay_status
+            remote.command("/status --verbose")
+            assert entered.wait(10)
+            try:
+                with fixture.condition:
+                    payload = "Private message queued while the Telegram effect is busy"
+                    fixture.dm(payload, sender_node_id=NODE)
+                    fixture.events[-1].update(source_kind="hub", source_id=HUB)
+                until(lambda: read_cursor(root)[2], "egress waiting for the effects lock")
+                fixture.revoked = True
+            finally:
+                release.set()
+            until(lambda: fixture.revocation_checks > 0, "revalidation after waiting for the effect")
+            remote.command("/status")
+            text(remote, "Cooplet is unavailable. Check the source and bearer.")
+            assert not any(name == "sendMessage" and payload in data["text"] for name, data, _ in remote.calls)
+        print("A queued Hub event revalidates the revoked bearer at publication time", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -203,19 +387,19 @@ def main():
     root.mkdir(mode=0o700)
     token = root / "telegram.token"
     private_write(token, TOKEN)
-    operator = root / "operator.json"
+    binary = args.binary.resolve()
     with node() as fixture, bot_api(topics=False) as remote:
-        private_write(operator, json.dumps({"node_id": NODE, "participant_id": OWNER,
-                                             "token": "fixture-operator", "endpoint": fixture.endpoint}))
-        command = bot_args(args.binary.resolve(), root / "adapter", remote, token, [
-            "node", "--operator-credential", operator, "--workspace-dir", "/fixture",
-        ])
+        command = connect_node(root, fixture, remote, binary, token)
         remote.faults["sendMessage"] = lambda call: ("drop",) if call["text"].startswith("first —") else None
         with daemon(command, root / "first.log") as child:
             remote.command("/start")
             text(remote, "Connected.")
             _, result = text(remote, "first — awaiting approval")
             assert result is None
+            fixture.next_event("participant.awaiting_approval", "participant", FIRST, {
+                "state": "awaiting_approval", "approval_id": fixture.agents[FIRST]["approval_id"],
+                "can_respond_remotely": True,
+            })
             fixture.dm("Arrived after the saved head")
             # An abrupt exit preserves an ambiguous external effect.
             child.kill()
@@ -291,25 +475,21 @@ def main():
             text(remote, "Next after NotModified", after=mark)
             assert not any(name == "editMessageText" and data["message_id"] == card["message_id"]
                            for name, data, _ in remote.calls[mark:])
+            question_races(remote, fixture)
             fixture.dm("", question={"mode": "text", "prompt": "Open before retention loss"})
             _, stale_card = text(remote, "Open before retention loss", after=mark)
+            until(lambda: read_cursor(root)[0] == fixture.last_seq, "stale question checkpoint")
             print("Oversized outgoing hint and a definite NotModified edit", flush=True)
 
-        stage = root / "adapter" / "telegram.sqlite3"
-
-        def cursor():
-            with contextlib.closing(sqlite3.connect(f"file:{stage}?mode=ro", uri=True)) as db:
-                return db.execute("SELECT last_seq, snapshot_id, pending_json FROM event_cursor").fetchone()
-
         for frame in ("http", "terminal"):
-            _, from_cursor, _ = cursor()
+            _, from_cursor, _ = read_cursor(root)
             with fixture.condition:
                 fixture.fail_stream = frame
                 head = fixture.last_seq
             mark = remote.marker()
             with daemon(command, root / f"resync-{frame}.log"):
                 remote.find("setMyCommands", after=mark)
-                until(lambda: (latest := cursor())[1] > from_cursor and latest[0] == head and latest[2] is None,
+                until(lambda: (latest := read_cursor(root))[1] > from_cursor and latest[0] == head and latest[2] is None,
                       f"{frame} resync snapshot")
                 if frame == "http":
                     stale, _ = text(remote, "This question is stale", after=mark)
@@ -318,6 +498,9 @@ def main():
                 fixture.dm(f"Reconnected after {frame} resync")
                 text(remote, f"Reconnected after {frame} resync", after=mark)
             print(f"Resynced after {frame} cursor loss", flush=True)
+
+    mode_change(root / "mode", binary, token)
+    revoked_while_waiting(root / "revoked", binary, token)
 
 
 if __name__ == "__main__":

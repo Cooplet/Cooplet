@@ -40,7 +40,9 @@ pub struct BotState {
     pub active_target: Option<Target>,
     pub active_update: Option<PendingUpdate>,
     pub blocked: bool,
+    pub topics_mode: Option<bool>,
     pub retained_unknowns: Vec<UnknownUpdate>,
+    pub acknowledged_approvals: BTreeMap<String, ApprovalEffect>,
     pub runs: BTreeMap<RunId, RunRoute>,
 }
 
@@ -70,6 +72,7 @@ pub struct Delivery {
     pub kind: DeliveryKind,
     pub position: usize,
     pub phase: Phase,
+    pub approval_in_flight: Option<ApprovalEffect>,
 }
 
 impl Delivery {
@@ -78,7 +81,13 @@ impl Delivery {
             kind,
             position: 0,
             phase: Phase::Ready,
+            approval_in_flight: None,
         }
+    }
+
+    pub fn ready(&mut self) {
+        self.phase = Phase::Ready;
+        self.approval_in_flight = None;
     }
 
     pub fn address(&self) -> String {
@@ -389,6 +398,14 @@ pub fn recover_topics(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub fn forget_topic_ids(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE bindings SET topic_id=NULL WHERE topic_id IS NOT NULL",
+        [],
+    )?;
+    Ok(())
+}
+
 pub fn reconcile_bindings(conn: &Connection, visible: &[Target], topics: bool) -> Result<()> {
     let mut stmt = conn.prepare("SELECT target_key,target_json FROM bindings")?;
     let mut rows = stmt.query([])?;
@@ -404,10 +421,7 @@ pub fn reconcile_bindings(conn: &Connection, visible: &[Target], topics: bool) -
         conn.execute("DELETE FROM bindings WHERE target_key=?1", [key])?;
     }
     if !topics {
-        conn.execute(
-            "UPDATE bindings SET topic_id=NULL WHERE topic_id IS NOT NULL",
-            [],
-        )?;
+        forget_topic_ids(conn)?;
     }
     Ok(())
 }
@@ -425,6 +439,21 @@ pub struct Approval {
     pub full_id: Option<String>,
     pub remote: bool,
     pub text: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ApprovalEffect {
+    pub target: Target,
+    pub approval: Approval,
+    pub created_ms: i64,
+}
+
+impl ApprovalEffect {
+    pub fn matches(&self, approval: &Approval) -> bool {
+        self.created_ms.saturating_add(RETENTION_MS) > now_ms()
+            && self.approval.full_id == approval.full_id
+            && (approval.full_id.is_some() || self.approval.text == approval.text)
+    }
 }
 
 #[derive(Clone)]
@@ -538,6 +567,9 @@ pub enum Closure {
     Answered {
         id: MessageId,
         answer: AnswerPayload,
+    },
+    AnsweredElsewhere {
+        id: Option<MessageId>,
     },
     Stale,
     Expired,

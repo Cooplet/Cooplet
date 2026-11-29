@@ -85,6 +85,9 @@ pub fn summary(card: &Card, answer: &AnswerPayload) -> String {
 pub fn closure_text(card: &Card, closure: &Closure) -> String {
     let text = match closure {
         Closure::Answered { answer, .. } => format!("✓ Answer: {}", summary(card, answer)),
+        Closure::AnsweredElsewhere { .. } => {
+            "This question was already answered in Cooplet.".to_owned()
+        }
         Closure::Stale => "This question is stale. Check Cooplet for the current state.".to_owned(),
         Closure::Expired => "This question has expired.".to_owned(),
     };

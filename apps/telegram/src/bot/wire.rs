@@ -38,6 +38,7 @@ pub struct Message {
     pub caption: Option<String>,
     pub document: Option<Document>,
     pub reply_to_message: Option<MessageContext>,
+    pub external_reply: Option<serde_json::Value>,
     pub forward_origin: Option<serde_json::Value>,
 }
 
