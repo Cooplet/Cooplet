@@ -63,17 +63,17 @@ pub fn management(
     target: Option<&Target>,
     command: &str,
     args: &[String],
-) -> Result<(String, Mutation), String> {
+) -> Result<(String, Mutation), super::pending::NoticeBody> {
     if !catalog.manage {
-        return Err("This action requires a Hub bearer with manage scope.".to_owned());
+        return Err("This action requires a Hub bearer with manage scope.".into());
     }
     match command {
         "new" => {
             let [client, rest @ ..] = args else {
-                return Err("Usage: /new <client|template> [name] [node] [dir]".to_owned());
+                return Err("Usage: /new <client|template> [name] [node] [dir]".into());
             };
             if rest.len() > 3 {
-                return Err("Usage: /new <client|template> [name] [node] [dir]".to_owned());
+                return Err("Usage: /new <client|template> [name] [node] [dir]".into());
             }
             let (node_arg, explicit_dir) = node_and_dir(&rest[rest.len().min(1)..]);
             let node = resolve_node(catalog, target, node_arg)?;
@@ -88,7 +88,7 @@ pub fn management(
                 ("template_id", client.as_str())
             };
             if value.is_empty() {
-                return Err("Supply a client kind or template name.".to_owned());
+                return Err("Supply a client kind or template name.".into());
             }
             let mut payload = json!({ "workspace_dir": dir });
             payload[field] = json!(value);
@@ -107,10 +107,10 @@ pub fn management(
         }
         "workflow" => {
             let [verb, name, rest @ ..] = args else {
-                return Err("Usage: /workflow run <name> [node] [dir]".to_owned());
+                return Err("Usage: /workflow run <name> [node] [dir]".into());
             };
             if verb != "run" || name.is_empty() || rest.len() > 2 {
-                return Err("Usage: /workflow run <name> [node] [dir]".to_owned());
+                return Err("Usage: /workflow run <name> [node] [dir]".into());
             }
             let (node_arg, explicit_dir) = node_and_dir(rest);
             let node = resolve_node(catalog, target, node_arg)?;
@@ -129,13 +129,13 @@ pub fn management(
         "stop" => {
             if let Some(run) = args.first().and_then(|arg| arg.parse::<RunId>().ok()) {
                 if args.len() > 2 {
-                    return Err("Usage: /stop <run_id> [node]".to_owned());
+                    return Err("Usage: /stop <run_id> [node]".into());
                 }
                 let known = state.runs.get(&run).map(|route| &route.node);
                 let node = if let Some(explicit) = args.get(1) {
                     let explicit = resolve_node(catalog, None, Some(explicit))?;
                     if known.is_some_and(|node| *node != explicit) {
-                        return Err("That run belongs to a different Node.".to_owned());
+                        return Err("That run belongs to a different Node.".into());
                     }
                     explicit
                 } else if let Some(known) = known {
@@ -156,18 +156,25 @@ pub fn management(
                 ));
             }
             if args.len() > 1 {
-                return Err("Usage: /stop [agent|run_id] [node]".to_owned());
+                return Err("Usage: /stop [agent|run_id] [node]".into());
             }
-            let requested = args.first().map(|name| catalog.resolve(name)).transpose()?;
+            let requested = args
+                .first()
+                .map(|name| {
+                    catalog
+                        .resolve(name)
+                        .map_err(|_| super::CatalogView::TargetChoices { name: name.clone() })
+                })
+                .transpose()?;
             let target = requested
                 .as_ref()
                 .or(target)
                 .ok_or_else(|| "Choose an agent with /use or supply its name.".to_owned())?;
             let Target::Participant { node, id } = target else {
-                return Err("Select an agent to stop it.".to_owned());
+                return Err("Select an agent to stop it.".into());
             };
             if !catalog.selectable(target) {
-                return Err("This agent is no longer available.".to_owned());
+                return Err("This agent is no longer available.".into());
             }
             let id: ParticipantId = id.parse().map_err(|_| "Invalid agent ID.".to_owned())?;
             let mut payload = json!({});
@@ -185,7 +192,7 @@ pub fn management(
                 },
             ))
         }
-        _ => Err(HELP.to_owned()),
+        _ => Err(HELP.into()),
     }
 }
 

@@ -285,6 +285,21 @@ def resumed_controls(root, binary, token):
             remote.command("/use worker")
             choices, _ = text(remote, "ambiguous")
             assert FIRST in choices["text"] and SECOND in choices["text"]
+            # A choice list can outlive its grants while Telegram throttles it.
+            # A newly unique match requires a fresh command from the owner.
+            def shrink_choices(data):
+                if "That name is ambiguous" in data["text"]:
+                    del fixture.agents[SECOND]
+                    return (429, "Too Many Requests")
+                return None
+
+            mark = remote.marker()
+            remote.faults["sendMessage"] = shrink_choices
+            remote.command("/stop worker")
+            text(remote, "Repeat your command to choose a target.", after=mark)
+            assert not any(method == "sendMessage" and SECOND in data["text"]
+                           for method, data, _ in remote.calls[mark:])
+            fixture.agents[SECOND] = participant(SECOND, "worker")
             remote.command(f"/use {FIRST}")
             text(remote, "Target selected.")
             remote.command("/status")

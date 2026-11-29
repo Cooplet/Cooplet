@@ -27,12 +27,36 @@ pub struct PendingUpdate {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+pub(super) enum CatalogView {
+    Status { verbose: bool },
+    TargetChoices { name: String },
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) enum NoticeBody {
-    Text(String),
-    Status {
-        verbose: bool,
+    Local(String),
+    Catalog {
+        view: CatalogView,
         digest: Option<String>,
     },
+}
+
+impl From<String> for NoticeBody {
+    fn from(message: String) -> Self {
+        Self::Local(message)
+    }
+}
+
+impl From<&str> for NoticeBody {
+    fn from(message: &str) -> Self {
+        Self::Local(message.to_owned())
+    }
+}
+
+impl From<CatalogView> for NoticeBody {
+    fn from(view: CatalogView) -> Self {
+        Self::Catalog { view, digest: None }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -364,7 +388,7 @@ impl App {
                     }
                 };
                 pending.stage = Stage::Notice {
-                    text: NoticeBody::Text(text),
+                    text: NoticeBody::Local(text),
                     position: 0,
                     in_flight: false,
                     accepted,
@@ -390,31 +414,45 @@ impl App {
     ) -> Result<bool> {
         let _effects = self.effects.lock().await;
         let rendered = match &mut text {
-            NoticeBody::Text(message) => message.clone(),
-            NoticeBody::Status { verbose, digest } => {
-                let state = self.store.tx(|tx| store::bot(tx)).await?;
-                let target = self
-                    .active_target(pending.chat, pending.topic, &state)
-                    .await?;
+            NoticeBody::Local(message) => message.clone(),
+            NoticeBody::Catalog { view, digest } => {
                 let catalog = self.source.catalog().await.ok();
-                let current = commands::status(
-                    self,
-                    &state,
-                    catalog.as_ref(),
-                    target.as_ref(),
-                    *verbose,
-                    pending.topic > 0,
-                )
-                .await?;
+                let (current, changed) = match view {
+                    CatalogView::Status { verbose } => {
+                        let state = self.store.tx(|tx| store::bot(tx)).await?;
+                        let target = self
+                            .active_target(pending.chat, pending.topic, &state)
+                            .await?;
+                        let current = commands::status(
+                            self,
+                            &state,
+                            catalog.as_ref(),
+                            target.as_ref(),
+                            *verbose,
+                            pending.topic > 0,
+                        )
+                        .await?;
+                        (current, "Status changed. Send /status again.")
+                    }
+                    CatalogView::TargetChoices { name } => {
+                        let changed =
+                            "Available targets changed. Repeat your command to choose a target.";
+                        let current = match catalog {
+                            None => {
+                                "Cooplet is unavailable. Try the command again later.".to_owned()
+                            }
+                            Some(catalog) => match catalog.resolve(name) {
+                                Err(choices) => choices,
+                                Ok(_) => changed.to_owned(),
+                            },
+                        };
+                        (current, changed)
+                    }
+                };
                 let current_digest = format!("{:x}", Sha256::digest(current.as_bytes()));
                 if position > 0 && digest.as_ref() != Some(&current_digest) {
-                    self.set_notice(
-                        pending,
-                        "Status changed. Send /status again.".to_owned(),
-                        false,
-                        None,
-                    )
-                    .await?;
+                    self.set_notice(pending, changed.to_owned(), false, None)
+                        .await?;
                     return Ok(true);
                 }
                 *digest = Some(current_digest);
@@ -558,7 +596,7 @@ impl App {
         topic_target: Option<(Target, String)>,
     ) -> Result<()> {
         pending.stage = Stage::Notice {
-            text: NoticeBody::Text(text),
+            text: NoticeBody::Local(text),
             position: 0,
             in_flight: false,
             accepted,
@@ -577,14 +615,20 @@ impl App {
             .await
     }
 
-    pub(super) async fn notice(&self, id: i64, chat: i64, topic: i64, notice: &str) -> Result<()> {
+    pub(super) async fn notice(
+        &self,
+        id: i64,
+        chat: i64,
+        topic: i64,
+        notice: impl Into<NoticeBody>,
+    ) -> Result<()> {
         self.admit(
             id,
             chat,
             topic,
             "Status".to_owned(),
             Stage::Notice {
-                text: NoticeBody::Text(notice.to_owned()),
+                text: notice.into(),
                 position: 0,
                 in_flight: false,
                 accepted: false,
@@ -641,7 +685,7 @@ pub(super) fn put_notice(state: &mut BotState, id: i64, chat: i64, topic: i64, t
         topic,
         label: "Status".to_owned(),
         stage: Stage::Notice {
-            text: NoticeBody::Text(text),
+            text: NoticeBody::Local(text),
             position: 0,
             in_flight: false,
             accepted: false,

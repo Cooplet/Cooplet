@@ -206,6 +206,9 @@ fn open(dir: PathBuf, pin: Pin) -> Result<Connection> {
         if decode::<Pin>(&existing)? != pin {
             return Err("Telegram state belongs to a different bot, owner, or Cooplet identity; use a fresh state directory".into());
         }
+        bot(&conn)
+            .and_then(|_| cursor(&conn))
+            .map_err(|_| "Unsupported Telegram state data; use a fresh state directory")?;
     }
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;

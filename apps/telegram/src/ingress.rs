@@ -2,7 +2,7 @@ mod commands;
 mod pending;
 
 pub use pending::PendingUpdate;
-use pending::{Stage, advance, put_notice};
+use pending::{CatalogView, Stage, advance, put_notice};
 
 use cooplet_client::api_path;
 use cooplet_protocol::{AnswerPayload, ApprovalAction, ParticipantId, QuestionMode};
@@ -279,22 +279,7 @@ impl App {
         if command == "status" {
             let verbose = args.first().is_some_and(|arg| arg == "--verbose");
             return self
-                .admit(
-                    id,
-                    chat,
-                    topic,
-                    "Status".to_owned(),
-                    Stage::Notice {
-                        text: pending::NoticeBody::Status {
-                            verbose,
-                            digest: None,
-                        },
-                        position: 0,
-                        in_flight: false,
-                        accepted: false,
-                        topic_target: None,
-                    },
-                )
+                .notice(id, chat, topic, CatalogView::Status { verbose })
                 .await;
         }
         if !matches!(command, "use" | "bind" | "new" | "stop" | "workflow") {
@@ -338,9 +323,12 @@ impl App {
             }
             let target = match catalog.resolve(&name) {
                 Ok(target) => target,
-                Err(error) => return self.notice(id, chat, topic, &error).await,
+                Err(_) => {
+                    return self
+                        .notice(id, chat, topic, CatalogView::TargetChoices { name })
+                        .await;
+                }
             };
-            let label = catalog.label(&target).unwrap_or(name);
             let bound = (command == "bind").then_some(topic);
             let _effects = self.effects.lock().await;
             return self
@@ -348,7 +336,7 @@ impl App {
                 .tx(move |tx| {
                     let mut state = store::bot(tx)?;
                     let result = commands::select(tx, &mut state, &target, chat, bound)?;
-                    put_notice(&mut state, id, chat, topic, format!("{result} {label}"));
+                    put_notice(&mut state, id, chat, topic, format!("{result} {name}"));
                     store::save_bot(tx, &state)
                 })
                 .await;
@@ -375,7 +363,7 @@ impl App {
                 )
                 .await
             }
-            Err(notice) => self.notice(id, chat, topic, &notice).await,
+            Err(notice) => self.notice(id, chat, topic, notice).await,
         }
     }
 
