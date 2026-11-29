@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Minimal ACP peer for the Telegram integration test."""
+
+import json
+import os
+from pathlib import Path
+import sys
+
+assert sys.argv[1:3] == ["acp", "--stdio"]
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if method == "initialize":
+        answer = {
+            "protocolVersion": 1,
+            "agentInfo": {"version": "1.5.18"},
+            "agentCapabilities": {
+                "loadSession": True,
+                "sessionCapabilities": {"resume": {}},
+                "_meta": {"antigravity": {"systemPrompt": {"append": True}}},
+            },
+        }
+    elif method == "session/new":
+        arg = sys.argv
+        root = Path(arg[arg.index("--gemini-dir") + 1]) / arg[arg.index("--app-data-dir") + 1]
+        root.mkdir(parents=True, exist_ok=True)
+        credential = request["params"]["mcpServers"][0]["args"][-1]
+        participant = json.loads(Path(credential).read_text())["participant_id"]
+        marker = Path(os.environ["TELEGRAM_FIXTURE_DIR"]) / participant
+        marker.write_text(credential)
+        answer = {"sessionId": participant}
+    elif method == "session/prompt":
+        answer = {"stopReason": "end_turn"}
+    elif method in {"session/resume", "session/load"}:
+        answer = {}
+    elif "id" not in request:
+        continue
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                          "error": {"code": -32601, "message": "Unsupported fixture request"}}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": answer}), flush=True)

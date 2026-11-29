@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "version": "0.6.0",
   "releaseIdentity": "1e3a61daf9a5a1527dd049d9f04f84a42ec22aaba783b66d16cbc95af285914c",
-  "generation": "d3fa4b26-0f52-45e7-a5d5-b0d82edc3418",
+  "generation": "7a04feb4-550a-40f2-80e6-f90bd367e72d",
   "packageMode": "registry",
   "managed": {
     ".devkit/compose.apps.yaml": {
@@ -278,15 +278,15 @@
   },
   "cargoResolution": {
     "version": 1,
-    "lock": "bfceb33d68cd037ce009627902480cf0aabe8659ffa6892c526cdd4a615ff082",
+    "lock": "8a3e999eb2fefdcbc4b2a2ad27a12c57416b035c205c97ce21c08e6290c31554",
     "inputs": {
-      "digest": "d2af1bdbbd4bd1ecad3933419a8a2a07366dc1ec5624afa25d973aaf3c822700",
+      "digest": "4297ec2f3e3ccf1c13c5c296aaacd5b63b6614614f5351d5c1d3b566c1e4fc3f",
       "policy": "00d8b3d32b7c797a033bf2c58fa1e24423be4935f49e230191efbca3284f4c6f",
       "members": {
         "apps/history": "92797d83d01bff52f6f07df99eab8328cf2af870f3ddf2f6c5680dc8a7495158",
         "apps/hub": "b508c75d630b59652e31257aaa3927f9d286dcbbd4a1248d768be8ed2ecd3a73",
         "apps/node": "4aea3e7ddc41b88bd75a6744ac4f34a324e7f1989c42b35ba0000c98b7fab6a3",
-        "apps/telegram": "52de4c63305a12e49bd6bca6ce1db4413a47c0c2a63b50e7d200a4e40327532e",
+        "apps/telegram": "e67aa1e5ee0566594ad2bd686d809f878f8a1fd72ba4ffe6e3ae8205bbc81239",
         "packages/cooplet-client": "650e7e07c95e905faafabc0a2471b6ba693ba218946a44a645dde96a9166863b",
         "packages/cooplet-platform": "30d6f391e221db62e536f8bcc3fb56bac94cc099cc1d7a1ddcad9e1976867cd1",
         "packages/cooplet-protocol": "937c99f2440e48b4406c7b5d5877d467ef8dc67a6fe2536580b8fcc0dce6f1f3",
