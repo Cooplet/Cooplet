@@ -274,6 +274,53 @@ def read_cursor(root):
         return db.execute("SELECT last_seq, snapshot_id, pending_json FROM event_cursor").fetchone()
 
 
+def resumed_controls(root, binary, token):
+    root.mkdir(mode=0o700)
+    with node() as fixture, bot_api(topics=False) as remote:
+        fixture.agents = {FIRST: participant(FIRST, "worker"), SECOND: participant(SECOND, "worker")}
+        command = connect_node(root, fixture, remote, binary, token)
+        with daemon(command, root / "before.log"):
+            remote.command("/start")
+            text(remote, "Connected.")
+            remote.command("/use worker")
+            choices, _ = text(remote, "ambiguous")
+            assert FIRST in choices["text"] and SECOND in choices["text"]
+            remote.command(f"/use {FIRST}")
+            text(remote, "Target selected.")
+            remote.command("/status")
+            status, _ = text(remote, "Selected — worker")
+            assert status["text"].count("worker — idle") == 2
+
+            remote.faults["sendMessage"] = (403, "Forbidden: bot was blocked by the user")
+            remote.command("/status")
+            remote.command("/new agy paused")
+            remote.command("/status")
+            text(remote, "Delivery paused.")
+            assert not fixture.posts
+            mark = remote.marker()
+            remote.command("/start")
+            text(remote, "Connected.", after=mark)
+            remote.command("/new agy resumed")
+            text(remote, "Agent resumed started.", after=mark)
+            assert [data["name"] for path, data in fixture.posts if path == "/v1/agents"] == ["resumed"]
+
+            fixture.dm("", question={"mode": "multi", "prompt": "Resume my selection",
+                                     "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]})
+            request, card = text(remote, "Resume my selection")
+            remote.faults["editMessageText"] = ("drop",)
+            remote.button(card, request["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+            remote.find("editMessageText", lambda data: data["message_id"] == card["message_id"])
+            fixture.dm("Inbox still works")
+            text(remote, "Inbox still works")
+        mark = remote.marker()
+        with daemon(command, root / "after.log"):
+            edit, _ = remote.find("editMessageText", lambda data: data["message_id"] == card["message_id"],
+                                  after=mark)
+            assert any(button["text"] == "Submit" for row in edit["reply_markup"]["inline_keyboard"]
+                       for button in row)
+        print("Paused commands, unambiguous selection and recovery of an open Multi keyboard", flush=True)
+
+
 def mode_change(root, binary, token):
     root.mkdir(mode=0o700)
     with node() as fixture, bot_api(topics=True) as remote:
@@ -362,6 +409,7 @@ def revoked_while_waiting(root, binary, token):
             if data["text"].startswith("Source: "):
                 entered.set()
                 assert release.wait(10)
+                return (429, "Too Many Requests")
             return None
 
         with daemon(command, root / "app.log"):
@@ -381,8 +429,9 @@ def revoked_while_waiting(root, binary, token):
             finally:
                 release.set()
             until(lambda: fixture.revocation_checks > 0, "revalidation after waiting for the effect")
-            remote.command("/status")
-            text(remote, "Cooplet is unavailable. Check the source and bearer.")
+            status, _ = text(remote, "Cooplet is unavailable. Check the source and bearer.")
+            assert FIRST not in status["text"]
+            assert not any(name == "sendMessage" and FIRST in data["text"] for name, data, _ in remote.calls)
             assert not any(name == "sendMessage" and payload in data["text"] for name, data, _ in remote.calls)
         print("A queued Hub event revalidates the revoked bearer at publication time", flush=True)
 
@@ -566,6 +615,7 @@ def main():
                 text(remote, f"Reconnected after {frame} resync", after=mark)
             print(f"Resynced after {frame} cursor loss", flush=True)
 
+    resumed_controls(root / "controls", binary, token)
     mode_change(root / "mode", binary, token)
     revoked_while_waiting(root / "revoked", binary, token)
     denied_attachment(root / "denied-attachment", binary, token, topics=False)

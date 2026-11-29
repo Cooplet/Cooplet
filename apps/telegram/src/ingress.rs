@@ -160,7 +160,7 @@ impl App {
                 if command == "start" && args.is_empty() {
                     return self.start(id, chat, topic, &state).await;
                 }
-                if state.chat.is_none() {
+                if state.chat.is_none() || (state.blocked && command != "status") {
                     return self.complete(id).await;
                 }
                 return self.command(id, chat, topic, command, args, &state).await;
@@ -276,13 +276,26 @@ impl App {
             return Ok(());
         }
 
-        let target = self.active_target(chat, topic, state).await?;
-        let catalog = self.source.catalog().await.ok();
         if command == "status" {
             let verbose = args.first().is_some_and(|arg| arg == "--verbose");
-            let notice =
-                commands::status(self, state, catalog.as_ref(), target.as_ref(), verbose).await?;
-            return self.notice(id, chat, topic, &notice).await;
+            return self
+                .admit(
+                    id,
+                    chat,
+                    topic,
+                    "Status".to_owned(),
+                    Stage::Notice {
+                        text: pending::NoticeBody::Status {
+                            verbose,
+                            digest: None,
+                        },
+                        position: 0,
+                        in_flight: false,
+                        accepted: false,
+                        topic_target: None,
+                    },
+                )
+                .await;
         }
         if !matches!(command, "use" | "bind" | "new" | "stop" | "workflow") {
             return self.notice(id, chat, topic, commands::HELP).await;
@@ -290,7 +303,8 @@ impl App {
         if self.saturated(state) {
             return self.notice(id, chat, topic, SATURATED).await;
         }
-        let Some(catalog) = catalog else {
+        let target = self.active_target(chat, topic, state).await?;
+        let Ok(catalog) = self.source.catalog().await else {
             return self
                 .notice(
                     id,

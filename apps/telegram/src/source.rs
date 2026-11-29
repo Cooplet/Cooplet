@@ -407,7 +407,7 @@ impl Catalog {
                 || named_node.as_deref() == Some(name)
                 || (participant.node_id.is_some() && name == participant.participant_id.as_str())
             {
-                choices.push(qualified);
+                choices.push(format!("{qualified} ({})", target.key()));
                 matches.push(target);
             }
         }
@@ -419,7 +419,7 @@ impl Catalog {
                 matches.push(Target::Thread {
                     id: thread.thread_id.clone(),
                 });
-                choices.push(label);
+                choices.push(format!("{label} ({})", thread.thread_id));
             }
         }
         match matches.len() {

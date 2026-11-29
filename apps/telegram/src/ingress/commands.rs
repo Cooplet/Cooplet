@@ -271,6 +271,7 @@ pub async fn status(
     catalog: Option<&Catalog>,
     target: Option<&Target>,
     verbose: bool,
+    in_topic: bool,
 ) -> crate::Result<String> {
     let (work, indeterminate_cards) = app
         .store
@@ -315,7 +316,8 @@ pub async fn status(
     {
         lines.push(format!("Selected — {label}"));
     }
-    if target.is_none() || verbose {
+    let filter = target.filter(|_| in_topic && !verbose);
+    if filter.is_none() {
         for node in &catalog.nodes {
             let id = if verbose {
                 format!(" · {}", node.node_id)
@@ -327,9 +329,7 @@ pub async fn status(
     }
     for p in &catalog.participants {
         let agent = p.target();
-        if !catalog.selectable(&agent)
-            || (target.is_some_and(|target| *target != agent) && !verbose)
-        {
+        if !catalog.selectable(&agent) || filter.is_some_and(|target| *target != agent) {
             continue;
         }
         let node = p
@@ -350,7 +350,7 @@ pub async fn status(
         let thread_target = Target::Thread {
             id: thread.thread_id.clone(),
         };
-        if target.is_some_and(|target| *target != thread_target) && !verbose {
+        if filter.is_some_and(|target| *target != thread_target) {
             continue;
         }
         let id = if verbose {

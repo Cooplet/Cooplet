@@ -1,5 +1,6 @@
 use cooplet_protocol::{DeliveryState, ErrorCode, MessageId};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     Result,
@@ -26,6 +27,15 @@ pub struct PendingUpdate {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+pub(super) enum NoticeBody {
+    Text(String),
+    Status {
+        verbose: bool,
+        digest: Option<String>,
+    },
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) enum Stage {
     Upload {
         document: Document,
@@ -38,7 +48,7 @@ pub(super) enum Stage {
         attempts: u8,
     },
     Notice {
-        text: String,
+        text: NoticeBody,
         position: usize,
         in_flight: bool,
         accepted: bool,
@@ -183,7 +193,7 @@ impl App {
                 if in_flight {
                     return self.unknown_notice(pending, accepted).await;
                 }
-                self.send_notice(pending, &text, position, accepted, topic_target)
+                self.send_notice(pending, text, position, accepted, topic_target)
                     .await
             }
         }
@@ -354,7 +364,7 @@ impl App {
                     }
                 };
                 pending.stage = Stage::Notice {
-                    text,
+                    text: NoticeBody::Text(text),
                     position: 0,
                     in_flight: false,
                     accepted,
@@ -373,17 +383,49 @@ impl App {
     async fn send_notice(
         &self,
         mut pending: PendingUpdate,
-        text: &str,
+        mut text: NoticeBody,
         position: usize,
         accepted: bool,
         topic_target: Option<(Target, String)>,
     ) -> Result<bool> {
-        let parts = chunks(text, "");
+        let _effects = self.effects.lock().await;
+        let rendered = match &mut text {
+            NoticeBody::Text(message) => message.clone(),
+            NoticeBody::Status { verbose, digest } => {
+                let state = self.store.tx(|tx| store::bot(tx)).await?;
+                let target = self
+                    .active_target(pending.chat, pending.topic, &state)
+                    .await?;
+                let catalog = self.source.catalog().await.ok();
+                let current = commands::status(
+                    self,
+                    &state,
+                    catalog.as_ref(),
+                    target.as_ref(),
+                    *verbose,
+                    pending.topic > 0,
+                )
+                .await?;
+                let current_digest = format!("{:x}", Sha256::digest(current.as_bytes()));
+                if position > 0 && digest.as_ref() != Some(&current_digest) {
+                    self.set_notice(
+                        pending,
+                        "Status changed. Send /status again.".to_owned(),
+                        false,
+                        None,
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                *digest = Some(current_digest);
+                current
+            }
+        };
+        let parts = chunks(&rendered, "");
         let Some(part) = parts.get(position) else {
             self.complete(pending.id).await?;
             return Ok(true);
         };
-        let _effects = self.effects.lock().await;
         if let Some((target, name)) = &topic_target {
             match self.topic(pending.chat, target.clone(), name).await? {
                 Ok(topic) => pending.topic = topic,
@@ -403,7 +445,7 @@ impl App {
             }
         }
         pending.stage = Stage::Notice {
-            text: text.to_owned(),
+            text: text.clone(),
             position,
             in_flight: true,
             accepted,
@@ -415,7 +457,7 @@ impl App {
             Ok(_) if position + 1 == parts.len() => self.complete(pending.id).await?,
             Ok(_) => {
                 pending.stage = Stage::Notice {
-                    text: text.to_owned(),
+                    text: text.clone(),
                     position: position + 1,
                     in_flight: false,
                     accepted,
@@ -426,7 +468,7 @@ impl App {
             Err(Error::Unknown) => return self.unknown_notice(pending, accepted).await,
             Err(Error::RateLimited(delay)) => {
                 pending.stage = Stage::Notice {
-                    text: text.to_owned(),
+                    text: text.clone(),
                     position,
                     in_flight: false,
                     accepted,
@@ -441,7 +483,7 @@ impl App {
                 let topic = pending.topic;
                 pending.topic = 0;
                 pending.stage = Stage::Notice {
-                    text: text.to_owned(),
+                    text: text.clone(),
                     position,
                     in_flight: false,
                     accepted,
@@ -516,7 +558,7 @@ impl App {
         topic_target: Option<(Target, String)>,
     ) -> Result<()> {
         pending.stage = Stage::Notice {
-            text,
+            text: NoticeBody::Text(text),
             position: 0,
             in_flight: false,
             accepted,
@@ -542,7 +584,7 @@ impl App {
             topic,
             "Status".to_owned(),
             Stage::Notice {
-                text: notice.to_owned(),
+                text: NoticeBody::Text(notice.to_owned()),
                 position: 0,
                 in_flight: false,
                 accepted: false,
@@ -599,7 +641,7 @@ pub(super) fn put_notice(state: &mut BotState, id: i64, chat: i64, topic: i64, t
         topic,
         label: "Status".to_owned(),
         stage: Stage::Notice {
-            text,
+            text: NoticeBody::Text(text),
             position: 0,
             in_flight: false,
             accepted: false,

@@ -44,4 +44,5 @@ CREATE TABLE message_map (
 
 CREATE INDEX question_cards_expiry ON question_cards(expires_at_ms);
 CREATE INDEX message_map_expiry ON message_map(expires_at_ms);
-PRAGMA user_version = 1;
+CREATE INDEX message_map_approvals ON message_map(chat_id, tg_msg_id)
+    WHERE json_type(route_json, '$.approval') = 'object';

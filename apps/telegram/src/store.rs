@@ -8,8 +8,7 @@ use std::{
 
 use cooplet_platform::PrivateFs;
 use cooplet_protocol::{
-    AnswerPayload, EventEnvelope, MessageId, NodeId, ParticipantId, QuestionPayload, RunId,
-    SourceId,
+    AnswerPayload, MessageId, NodeId, ParticipantId, QuestionPayload, RunId, SourceId,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -92,7 +91,7 @@ impl Delivery {
 
     pub fn address(&self) -> String {
         match &self.kind {
-            DeliveryKind::Event { event, .. } => event.seq.to_string(),
+            DeliveryKind::Event { seq, .. } => seq.to_string(),
             DeliveryKind::Snapshot { id, .. } => format!("snapshot {id}.{}", self.position + 1),
         }
     }
@@ -101,7 +100,7 @@ impl Delivery {
 #[derive(Deserialize, Serialize)]
 pub enum DeliveryKind {
     Event {
-        event: Box<EventEnvelope>,
+        seq: u64,
         actions: Vec<Action>,
     },
     Snapshot {
@@ -178,26 +177,20 @@ fn open(dir: PathBuf, pin: Pin) -> Result<Connection> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     {
         let mut statement = conn.prepare(
-            "SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'
-             AND type IN ('table','trigger') ORDER BY name",
+            "SELECT sql FROM sqlite_schema WHERE substr(name,1,7) <> 'sqlite_' ORDER BY sql",
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let objects: Vec<_> = rows.collect::<rusqlite::Result<_>>()?;
-        let expected = [
-            "bindings",
-            "bot_state",
-            "event_cursor",
-            "message_map",
-            "question_cards",
-        ];
+        let objects = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut expected: Vec<_> = SCHEMA
+            .split(';')
+            .map(str::trim)
+            .filter(|sql| !sql.is_empty())
+            .collect();
+        expected.sort_unstable();
         let valid = match version {
             0 => objects.is_empty(),
-            1 => objects
-                .iter()
-                .map(|(kind, name)| (kind.as_str(), name.as_str()))
-                .eq(expected.into_iter().map(|name| ("table", name))),
+            1 => objects.iter().map(String::as_str).eq(expected),
             _ => false,
         };
         if !valid {
@@ -221,6 +214,7 @@ fn open(dir: PathBuf, pin: Pin) -> Result<Connection> {
     let tx = conn.transaction()?;
     if version == 0 {
         tx.execute_batch(SCHEMA)?;
+        tx.pragma_update(None, "user_version", 1)?;
         tx.execute(
             "INSERT INTO bot_state VALUES (1, ?1, ?2)",
             params![encode(&pin)?, encode(&BotState::default())?],

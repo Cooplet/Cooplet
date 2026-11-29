@@ -93,7 +93,8 @@ or larger attachments it shows an authenticated download command.
 Keep the same private state directory across restarts. It contains
 telegram.sqlite3 and its SQLite sidecars. Use a fresh directory if you change
 the bot, owner, Cooplet source or Cooplet identity. You can rotate either
-credential while retaining the same identity. Run one process per bot under
+credential while retaining the same identity. A pre-release schema change also
+requires a fresh state directory. Run one process per bot under
 the same runtime directory.
 
 If Telegram may have taken a send or topic creation, the adapter records an
@@ -106,7 +107,9 @@ next event. Acknowledging a snapshot part continues with the remaining parts.
 For an uncertain command, /status lists the update ID and whether Cooplet
 accepted the action. Check Cooplet before issuing a new command. Use
 /status ack update <id> to clear that diagnostic. The bot keeps up to 32
-uncertain updates for 30 days. Send /start after unblocking the bot.
+uncertain updates for 30 days. Send /start after unblocking the bot to resume
+commands and message delivery. While paused, /status and its acknowledgements
+remain available.
 
 If the stream retention window moves beyond the saved cursor, the adapter
 reconciles the visible catalog at the new event head. Questions whose answer

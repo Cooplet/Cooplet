@@ -53,7 +53,7 @@ impl App {
         let mut connection: Option<EventStream> = None;
         let mut backoff = Backoff::new();
         let mut idle = tokio::time::Instant::now() + STREAM_IDLE;
-        let mut maintenance = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut maintenance = tokio::time::Instant::now();
         loop {
             let (state, cursor) = self
                 .store
@@ -148,7 +148,7 @@ impl App {
                                 cursor.last_seq = event.seq;
                             } else {
                                 cursor.pending = Some(Delivery::new(DeliveryKind::Event {
-                                    event: Box::new(event),
+                                    seq: event.seq,
                                     actions,
                                 }));
                             }
@@ -272,7 +272,11 @@ impl App {
                         else {
                             return Err("Telegram snapshot disappeared".into());
                         };
-                        *entry = Some(actions);
+                        if actions.is_empty() {
+                            finish(&mut cursor);
+                        } else {
+                            *entry = Some(actions);
+                        }
                         store::reconcile_bindings(tx, &visible, topics)?;
                         store::save_cursor(tx, &cursor)
                     })
@@ -280,16 +284,9 @@ impl App {
                 return Ok(Step::Ready);
             }
         };
-        let Some(action) = actions.get(work.position) else {
-            self.store
-                .tx(|tx| {
-                    let mut cursor = store::cursor(tx)?;
-                    finish(&mut cursor);
-                    store::save_cursor(tx, &cursor)
-                })
-                .await?;
-            return Ok(Step::Ready);
-        };
+        let action = actions
+            .get(work.position)
+            .ok_or("Invalid Telegram delivery position")?;
         match action.clone() {
             Action::Publish {
                 target,
@@ -530,8 +527,16 @@ impl App {
                     .await
             }
             Err(Error::Unknown) => {
+                // Reconcile the latest desired keyboard on the next maintenance
+                // pass. Other events (including an answer) can progress first.
                 card.ui_unknown = true;
-                self.card_done(card, false).await
+                self.store
+                    .tx(move |tx| {
+                        store::save_card(tx, &card)?;
+                        next(tx)
+                    })
+                    .await?;
+                Ok(Step::Ready)
             }
             Err(error) => self.handle_send_failure(card.chat, 0, error).await,
         }
@@ -899,7 +904,7 @@ impl App {
                     .as_mut()
                     .ok_or("Telegram delivery disappeared")?;
                 let event_seq = match &work.kind {
-                    DeliveryKind::Event { event, .. } => Some(event.seq),
+                    DeliveryKind::Event { seq, .. } => Some(*seq),
                     DeliveryKind::Snapshot { .. } => None,
                 };
                 if let Some(mut card) = card {
@@ -908,8 +913,7 @@ impl App {
                     store::save_card(tx, &card)?;
                 }
                 store::record_message(tx, chat, message, topic, event_seq, work.position, &route)?;
-                work.position += 1;
-                work.ready();
+                advance_part(&mut cursor)?;
                 store::save_cursor(tx, &cursor)
             })
             .await?;
@@ -984,12 +988,9 @@ pub fn acknowledge(
         card.ui_unknown = true;
         store::save_card(conn, &card)?;
     }
-    match &mut pending.kind {
+    match pending.kind {
         DeliveryKind::Event { .. } => finish(cursor),
-        DeliveryKind::Snapshot { .. } => {
-            pending.position += 1;
-            pending.ready();
-        }
+        DeliveryKind::Snapshot { .. } => advance_part(cursor)?,
     }
     Ok(true)
 }
@@ -997,7 +998,7 @@ pub fn acknowledge(
 fn finish(cursor: &mut Cursor) {
     if let Some(work) = cursor.pending.take() {
         cursor.last_seq = match work.kind {
-            DeliveryKind::Event { event, .. } => event.seq,
+            DeliveryKind::Event { seq, .. } => seq,
             DeliveryKind::Snapshot { head, .. } => head,
         };
     }
@@ -1005,13 +1006,32 @@ fn finish(cursor: &mut Cursor) {
 
 fn next(conn: &rusqlite::Connection) -> Result<()> {
     let mut cursor = store::cursor(conn)?;
+    advance_part(&mut cursor)?;
+    store::save_cursor(conn, &cursor)
+}
+
+fn advance_part(cursor: &mut Cursor) -> Result<()> {
     let work = cursor
         .pending
         .as_mut()
         .ok_or("Telegram delivery disappeared")?;
+    let count = match &work.kind {
+        DeliveryKind::Event { actions, .. }
+        | DeliveryKind::Snapshot {
+            actions: Some(actions),
+            ..
+        } => actions.len(),
+        DeliveryKind::Snapshot { actions: None, .. } => {
+            return Err("Telegram snapshot has no actions".into());
+        }
+    };
     work.position += 1;
-    work.ready();
-    store::save_cursor(conn, &cursor)
+    if work.position >= count {
+        finish(cursor);
+    } else {
+        work.ready();
+    }
+    Ok(())
 }
 
 fn approval_markup(approval: &Approval) -> ReplyMarkup {
