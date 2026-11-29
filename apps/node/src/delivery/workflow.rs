@@ -34,12 +34,6 @@ use super::{
 
 const WORKFLOW_MESSAGE_TTL_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 
-enum WorkflowClaim {
-    Ready,
-    Unavailable,
-    Restore,
-}
-
 pub(crate) fn validate_prompt_attachments(
     prompt: &str,
     attachments: &[AttachmentRef],
@@ -95,18 +89,25 @@ impl DeliveryService {
         generation: u64,
         operation: &Operation,
         input: &AgentTurnInput,
+        admission: &cooplet_platform::AdmissionGuard,
     ) -> Result<TurnInput> {
         self.check_workflow_attachments(access, &input.attachments)
             .await?;
         let access = access.clone();
         let participant = participant.clone();
         let operation = operation.clone();
+        let admission = admission.clone();
         let attachments = input.attachments.clone();
         let prompt = input.prompt.clone();
         let message_id = MessageId::generate()?;
         let root = self.blob_root.clone();
         self.operations
-            .finalize(move |tx| {
+            .record_proof(move |tx| {
+                if admission.is_expired() {
+                    return Err(
+                        unavailable("turn_expired", "The turn expired before admission").into(),
+                    );
+                }
                 let now = crate::now_ms().map_err(NodeError::from)?;
                 access.require_active(tx, now)?;
                 let row: bool = tx.query_row(
@@ -286,13 +287,13 @@ impl DeliveryService {
                     ttl,
                 )?;
                 VerifiedAttachments::attach(tx, &attachments, now)?;
-                Ok(WriteOutcome::new((
+                Ok(operation.confirm_reservation(WriteOutcome::new((
                     ReceiptLookup::Pending {
                         id: operation.id.to_string(),
                         resource_id: Some(participant.to_string()),
                     },
                     Some((operation.id.clone(), now.saturating_add(ttl))),
-                )))
+                ))))
             })
             .await?;
         let waiting_for_dispatch = receipt.1.is_some();
@@ -394,6 +395,7 @@ impl DeliveryService {
             self.fail_workflow_dispatch(
                 operation,
                 item.queue_id,
+                "queued",
                 "cancelled",
                 unavailable(
                     "corrupt_turn_envelope",
@@ -407,6 +409,7 @@ impl DeliveryService {
             self.fail_workflow_dispatch(
                 operation,
                 item.queue_id,
+                "queued",
                 "cancelled",
                 unavailable(
                     "corrupt_turn_envelope",
@@ -429,7 +432,7 @@ impl DeliveryService {
             u64::try_from(item.deadline.saturating_sub(now)).map_err(NodeError::internal)?,
         ));
         if let Err(problem) = check_schema(&live, envelope.output_schema.is_some()) {
-            self.fail_workflow_dispatch(operation, item.queue_id, "cancelled", problem)
+            self.fail_workflow_dispatch(operation, item.queue_id, "queued", "cancelled", problem)
                 .await?;
             return Ok(true);
         }
@@ -437,7 +440,7 @@ impl DeliveryService {
             .check_workflow_attachments(&access, &item.attachments)
             .await
         {
-            self.fail_workflow_dispatch(operation, item.queue_id, "cancelled", problem)
+            self.fail_workflow_dispatch(operation, item.queue_id, "queued", "cancelled", problem)
                 .await?;
             return Ok(true);
         }
@@ -449,44 +452,30 @@ impl DeliveryService {
         let op = envelope.operation();
         let queue_id = item.queue_id;
         let deadline = item.deadline;
-        let claim = self.operations.reserve_native(true, {
+        let claimed = self.operations.finalize({
             let op = op.clone();
             let access = access.clone();
             let participant = participant.clone();
             let admission = admission.clone();
-            move |tx, recovering| {
+            move |tx| {
                 let now = crate::now_ms().map_err(NodeError::from)?;
-                if recovering && op.owns_pending(tx, participant.as_str())? {
-                    let dispatched: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM intake_queue WHERE queue_id = ?1
-                         AND message_id = ?2 AND participant_id = ?3 AND payload_envelope = ?4
-                         AND state = 'dispatched')",
-                        params![queue_id, item.message_id.as_str(), participant.as_str(), item.envelope],
-                        |row| row.get(0),
-                    )?;
-                    if dispatched {
-                        // This slot still owns admission and has made no native call.
-                        // Rearm the same item, including its original deadline.
-                        return Ok(WriteOutcome::new(WorkflowClaim::Restore));
-                    }
-                }
                 if admission.is_expired() || now >= item.deadline {
-                    return Ok(WriteOutcome::new(WorkflowClaim::Unavailable));
+                    return Ok(WriteOutcome::new(false));
                 }
                 if let Err(error) = access.require_active(tx, now) {
                     if error.code() == ErrorCode::Unauthorized {
-                        return Ok(WriteOutcome::new(WorkflowClaim::Unavailable));
+                        return Ok(WriteOutcome::new(false));
                     }
                     return Err(error.into());
                 }
                 verify_owned(tx, &access.run_id, &participant)?;
                 if !op.owns_pending(tx, participant.as_str())? {
-                    return Ok(WriteOutcome::new(WorkflowClaim::Unavailable));
+                    return Ok(WriteOutcome::new(false));
                 }
                 if !super::queue::still_live(tx, &item.attachments, now)? {
                     let notice = finish_queued_problem(tx, &op.id, item.queue_id, &access.run_id, now, "cancelled",
                         &unavailable("attachment_unavailable", "An attachment expired before turn admission"))?;
-                    return Ok(WriteOutcome::with_events(WorkflowClaim::Unavailable, vec![notice]));
+                    return Ok(WriteOutcome::with_events(false, vec![notice]));
                 }
                 let updated = tx.execute(
                     "UPDATE intake_queue SET state = 'dispatched', dispatched_at_ms = ?4
@@ -494,27 +483,44 @@ impl DeliveryService {
                        AND EXISTS(SELECT 1 FROM participants WHERE participant_id = ?3 AND generation = ?5 AND state = 'idle')",
                     params![item.queue_id, item.envelope, participant.as_str(), now, generation],
                 )?;
-                Ok(WriteOutcome::new(if updated == 1 { WorkflowClaim::Ready } else { WorkflowClaim::Unavailable }))
-            }
-        }).await;
-        match claim? {
-            WorkflowClaim::Ready => (),
-            WorkflowClaim::Restore => {
-                self.requeue_workflow_turn(&access, &op, queue_id, deadline)
-                    .await?;
-                slot.release_without_wakeup();
-                return Ok(true);
-            }
-            WorkflowClaim::Unavailable => {
-                slot.release_without_wakeup();
-                if admission.is_expired() {
-                    self.expire_workflow_queue(op.id.clone()).await;
+                if updated == 0 {
+                    return Ok(WriteOutcome::new(false));
                 }
-                return self.persisted_idle(&participant, generation).await;
+                Ok(WriteOutcome::new(true).with_commit_witness(
+                    "SELECT 1 FROM intake_queue WHERE queue_id = ?1 AND message_id = ?2
+                     AND state = 'dispatched' AND dispatched_at_ms = ?3",
+                    [queue_id.into(), item.message_id.to_string().into(), now.into()],
+                ))
             }
+        }).await?;
+        if !claimed {
+            slot.release_without_wakeup();
+            if admission.is_expired() {
+                self.expire_workflow_queue(op.id.clone()).await;
+            }
+            return self.persisted_idle(&participant, generation).await;
         }
-
         self.stop_workflow_queue_deadline(&op.id);
+        if admission.is_expired() {
+            let (terminal, problem) = if parent.is_expired() {
+                (
+                    "cancelled",
+                    unavailable(
+                        "workflow_finished",
+                        "The workflow stopped before turn admission",
+                    ),
+                )
+            } else {
+                (
+                    "expired",
+                    unavailable("turn_expired", "The queued turn expired before admission"),
+                )
+            };
+            self.fail_workflow_dispatch(op.id, queue_id, "dispatched", terminal, problem)
+                .await?;
+            slot.release_without_wakeup();
+            return Ok(true);
+        }
         // The writer committed the dispatch fence. This task is the only
         // owner of native admission, regardless of HTTP cancellation.
         let service = self.clone();
@@ -529,7 +535,7 @@ impl DeliveryService {
                 queued: true,
             };
             match work
-                .execute(&workflows, &service.db, &service.operations, live, slot)
+                .execute(&workflows, &service.operations, live, slot)
                 .await
             {
                 Ok(TurnDispatch::Settled) => {}
@@ -613,6 +619,7 @@ impl DeliveryService {
         &self,
         operation: OperationId,
         queue_id: i64,
+        expected: &'static str,
         queue_state: &'static str,
         problem: NodeError,
     ) -> Result<()> {
@@ -621,8 +628,8 @@ impl DeliveryService {
             let actor = tx.query_row(
                 "SELECT o.actor_id FROM operations o JOIN messages m ON m.operation_id = o.operation_id
                  JOIN intake_queue q ON q.message_id = m.message_id
-                 WHERE o.operation_id = ?1 AND o.kind = ?2 AND q.queue_id = ?3 AND q.state = 'queued'",
-                params![operation.as_str(), RUN, queue_id],
+                 WHERE o.operation_id = ?1 AND o.kind = ?2 AND q.queue_id = ?3 AND q.state = ?4",
+                params![operation.as_str(), RUN, queue_id, expected],
                 |row| row.get::<_, String>(0),
             ).optional()?;
             let Some(actor) = actor else { return Ok(WriteOutcome::new(())) };

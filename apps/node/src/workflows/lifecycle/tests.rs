@@ -119,6 +119,52 @@ impl Drop for Scratch {
 }
 
 #[tokio::test]
+async fn worker_admission_requires_its_persisted_process_identity() -> TestResult {
+    let root = Scratch(PrivateFs::ensure_private_dir(
+        &std::env::temp_dir().join(NodeId::generate()?.as_str()),
+    )?);
+    let node = OpenNode::start(NodeConfig::new(root.0.join("state"), root.0.clone())).await?;
+    let auth = node.auth.clone();
+    let run = RunId::generate()?;
+    let credential = WorkflowCredential::new()?;
+    let attempt = Attempt::new(run.clone(), &credential);
+    node.engine
+        .db()
+        .write(move |tx| -> store::WriteResult<()> {
+            registered_run(tx, &auth, &run, &credential)?;
+            tx.execute(
+                "UPDATE workflow_runs SET runner_pid = NULL, runner_pgid = NULL,
+                     runner_start_token = NULL WHERE run_id = ?1",
+                [run.as_str()],
+            )?;
+            store::reserve_workflow_address(tx, &run, 1)?;
+            Ok(WriteOutcome::new(()))
+        })
+        .await?;
+    for (end, released) in [("ROLLBACK", false), ("COMMIT", true)] {
+        let access = attempt.access.clone();
+        let result = node
+            .engine
+            .db()
+            .write(move |tx| -> store::WriteResult<()> {
+                let identity = cooplet_platform::ProcessIdentity {
+                    pid: 42,
+                    pgid: 42,
+                    start_token: "worker-fixture".into(),
+                };
+                let admission = store::publish_identity(tx, 2, &access, &identity)?;
+                // Force the actor's following COMMIT to fail after a known outcome.
+                tx.execute_batch(end)?;
+                Ok(admission)
+            })
+            .await;
+        assert_eq!(result.is_ok(), released, "{result:?}");
+    }
+    node.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn verified_restart_cleanup_preserves_the_timeout_verdict() -> TestResult {
     let root = Scratch(PrivateFs::ensure_private_dir(
         &std::env::temp_dir().join(NodeId::generate()?.as_str()),

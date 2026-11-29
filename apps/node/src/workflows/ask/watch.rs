@@ -383,7 +383,14 @@ async fn transition(
                     params![id.as_str(), now, message_id.as_str()],
                 ),
             }?;
-            Ok(WriteOutcome::new(rows == 1))
+            let outcome = WriteOutcome::new(rows == 1);
+            if rows == 1 && matches!(transition, Transition::Claim) {
+                return Ok(outcome.with_commit_witness(
+                    "SELECT 1 FROM operations WHERE operation_id = ?1 AND state = 'in_progress'",
+                    [id.to_string().into()],
+                ));
+            }
+            Ok(outcome)
         })
         .await
 }

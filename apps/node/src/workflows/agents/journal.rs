@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use cooplet_platform::AdmissionGuard;
 use cooplet_protocol::{ErrorCode, OperationId, ParticipantId, ProblemDetails, RunId};
-use cooplet_storage::{DbActor, EventNotice, WriteOutcome};
+use cooplet_storage::{EventNotice, WriteOutcome};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +12,7 @@ use crate::{
     auth::WorkflowAccess,
     clients::{
         LiveSession, SubmitOutcome, SubmitSlot, SubmitTurnRequest, TurnFinishStatus, TurnInput,
-        apply_submit_outcome,
+        TurnOutput, apply_submit_outcome,
     },
     error::{NodeError, Result},
     now_ms,
@@ -44,15 +44,6 @@ pub(crate) struct AgentTurnResult {
     structured: Option<Value>,
 }
 
-pub(crate) struct TurnCompletion<'a> {
-    pub participant_id: &'a ParticipantId,
-    pub generation: u64,
-    pub operation_key: &'a str,
-    pub status: TurnFinishStatus,
-    pub text: &'a str,
-    pub structured: Option<&'a Value>,
-}
-
 pub(crate) enum TurnDispatch {
     Settled,
     RetryWhenIdle,
@@ -72,14 +63,13 @@ impl TurnWork {
     pub(crate) async fn execute(
         self,
         workflows: &WorkflowService,
-        db: &DbActor,
         ops: &OperationBook,
         live: Arc<LiveSession>,
         mut slot: SubmitSlot,
     ) -> Result<TurnDispatch> {
         let mut disconnected = live.workflow_disconnect();
-        let mut uncertain = db.subscribe_uncertain_commits();
-        let mut completions = ops.subscribe_workflow_completions();
+        let terminal =
+            live.workflow_terminal(self.operation.id.to_string(), self.admission.clone());
         let deadline = tokio::time::sleep(Duration::from_millis(
             self.admission.remaining_ms().unwrap_or(0),
         ));
@@ -100,18 +90,13 @@ impl TurnWork {
             .await;
 
         let operation = self.operation;
-        let op = operation.clone();
         let access = self.access;
         let participant = self.participant;
         let generation = slot.generation();
         let after_seq = slot.submitted_after_seq();
-        let lifecycle_access = access.clone();
+        let state_participant = participant.clone();
 
-        // Process any early terminal event before deciding that an ACK loss is
-        // unknown: the same slot can contain independently correlated proof.
-        if !matches!(outcome, SubmitOutcome::Accepted { .. }) {
-            live.drain_terminal_events().await;
-        }
+        terminal.acknowledge(&outcome);
         let approval = if matches!(
             outcome,
             SubmitOutcome::AwaitingApproval(_) | SubmitOutcome::Unknown(_)
@@ -122,7 +107,7 @@ impl TurnWork {
                 let pending = apply_submit_outcome(
                     tx,
                     now_ms().map_err(NodeError::from)?,
-                    &participant,
+                    &state_participant,
                     generation,
                     after_seq,
                     &saved_outcome,
@@ -137,6 +122,12 @@ impl TurnWork {
         };
         slot.finish(&outcome, approval).await;
 
+        if !matches!(outcome, SubmitOutcome::Accepted { .. })
+            && let Some(output) = terminal.finish()
+        {
+            record_completion(ops, &operation.id, &participant, generation, output).await?;
+            return Ok(TurnDispatch::Settled);
+        }
         if self.queued
             && matches!(
                 outcome,
@@ -167,43 +158,34 @@ impl TurnWork {
                 "The turn expired before admission",
             )),
         };
-        if let Some(problem) = problem {
-            settle_problem(ops, workflows, &lifecycle_access, op, problem).await?;
-            return Ok(TurnDispatch::Settled);
-        }
-
-        let outcome = loop {
-            if ops.workflow_turn_is_settled(&operation.id).await? {
-                return Ok(TurnDispatch::Settled);
-            }
-            let reason = tokio::select! {
+        let reason = if problem.is_none() {
+            tokio::select! {
                 biased;
+                () = terminal.ready() => None,
                 _ = disconnected.changed() => Some("turn_completion_unconfirmed"),
                 () = &mut deadline => Some("turn_deadline_after_intake"),
-                _ = uncertain.changed() => None,
-                () = async {
-                    while completions.recv().await.is_ok_and(|id| id != operation.id) {}
-                } => None,
-            };
-            if let Some(reason) = reason {
-                live.drain_terminal_events().await;
-                if ops.workflow_turn_is_settled(&operation.id).await? {
-                    return Ok(TurnDispatch::Settled);
-                }
-                break reason;
             }
+        } else {
+            None
         };
-        settle_problem(ops, workflows, &access, operation, unknown_turn(outcome)).await?;
+        if let Some(output) = terminal.finish() {
+            record_completion(ops, &operation.id, &participant, generation, output).await?;
+        } else if let Some(problem) = problem.or_else(|| reason.map(unknown_turn)) {
+            settle_problem(ops, workflows, &access, operation, problem).await?;
+        }
         Ok(TurnDispatch::Settled)
     }
 }
 
-pub(crate) async fn on_turn_completed(ops: &OperationBook, event: TurnCompletion<'_>) {
-    let Ok(operation_id) = OperationId::parse(event.operation_key) else {
-        return;
-    };
-    let participant = event.participant_id.clone();
-    let generation = event.generation;
+async fn record_completion(
+    ops: &OperationBook,
+    operation_id: &OperationId,
+    participant: &ParticipantId,
+    generation: u64,
+    event: TurnOutput,
+) -> Result<()> {
+    let operation_id = operation_id.clone();
+    let participant = participant.clone();
     let status = match event.status {
         TurnFinishStatus::Completed => Some(AgentTurnStatus::Completed),
         TurnFinishStatus::Failed => Some(AgentTurnStatus::Failed),
@@ -212,34 +194,12 @@ pub(crate) async fn on_turn_completed(ops: &OperationBook, event: TurnCompletion
     };
     let result = status.map(|status| AgentTurnResult {
         status,
-        text: event.text.to_owned(),
-        structured: event.structured.cloned(),
+        text: event.text,
+        structured: event.structured,
     });
-    let wake = operation_id.clone();
-    let recorded = ops
-        .record_proof(move |tx| {
-            let Some((run_id, kind)) = tx
-                .query_row(
-                    "SELECT o.actor_id, o.kind FROM operations o
-             JOIN participants p ON p.participant_id = o.resource_id
-             WHERE o.operation_id = ?1 AND p.participant_id = ?2 AND p.generation = ?3
-               AND o.kind IN (?4, ?5) AND o.state = 'in_progress'
-               AND o.result_json IS NULL AND o.error_json IS NULL",
-                    params![
-                        operation_id.as_str(),
-                        participant.as_str(),
-                        generation,
-                        RUN,
-                        RUN_ONCE
-                    ],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()?
-            else {
-                return Ok(WriteOutcome::new(()));
-            };
-            let run_id = RunId::parse(&run_id).map_err(NodeError::from)?;
-            let (value, error) = if let Some(result) = &result
+    let (value, error) = tokio::task::spawn_blocking(move || -> Result<_> {
+        Ok(
+            if let Some(result) = &result
                 && json_encoded_len(result).map_err(NodeError::internal)? <= MAX_RESULT_BYTES
             {
                 (
@@ -257,25 +217,45 @@ pub(crate) async fn on_turn_completed(ops: &OperationBook, event: TurnCompletion
                     None,
                     Some(serialize_problem(&error.0).map_err(NodeError::internal)?),
                 )
-            };
-            let notices = record_result(
-                tx,
-                &operation_id,
-                &run_id,
-                &kind,
-                value.as_deref(),
-                error.as_deref(),
-                now_ms().map_err(NodeError::from)?,
-            )?;
-            Ok(WriteOutcome::with_events((), notices))
-        })
-        .await;
-    match recorded {
-        // The CAS may have been applied by an earlier unacknowledged commit.
-        // A hint wakes the waiter to read the authoritative receipt in either case.
-        Ok(_) => ops.notify_workflow_completion(wake),
-        Err(error) => tracing::warn!(%error, "Could not persist a workflow turn completion"),
-    }
+            },
+        )
+    })
+    .await
+    .map_err(NodeError::internal)??;
+    ops.record_proof(move |tx| {
+        let Some((run_id, kind)) = tx
+            .query_row(
+                "SELECT o.actor_id, o.kind FROM operations o
+             JOIN participants p ON p.participant_id = o.resource_id
+             WHERE o.operation_id = ?1 AND p.participant_id = ?2 AND p.generation = ?3
+               AND o.kind IN (?4, ?5) AND o.state = 'in_progress'
+               AND o.result_json IS NULL AND o.error_json IS NULL",
+                params![
+                    operation_id.as_str(),
+                    participant.as_str(),
+                    generation,
+                    RUN,
+                    RUN_ONCE
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(WriteOutcome::new(()));
+        };
+        let run_id = RunId::parse(&run_id).map_err(NodeError::from)?;
+        let notices = record_result(
+            tx,
+            &operation_id,
+            &run_id,
+            &kind,
+            value.as_deref(),
+            error.as_deref(),
+            now_ms().map_err(NodeError::from)?,
+        )?;
+        Ok(WriteOutcome::with_events((), notices))
+    })
+    .await
 }
 
 fn record_result(
@@ -537,15 +517,12 @@ mod tests {
 
         let mut notices = node.engine.db().subscribe();
         let structured = json!({"answer": 42});
-        let event = |generation| TurnCompletion {
-            participant_id: &agent,
-            generation,
-            operation_key: op.id.as_str(),
+        let output = || TurnOutput {
             status: TurnFinishStatus::Completed,
-            text: "exact result",
-            structured: Some(&structured),
+            text: "exact result".into(),
+            structured: Some(structured.clone()),
         };
-        on_turn_completed(&book, event(2)).await;
+        record_completion(&book, &op.id, &agent, 2, output()).await?;
         assert!(!book.workflow_turn_is_settled(&op.id).await?);
         // Keep the sole writer and its queue occupied beyond the HTTP finalization window.
         let (started, ready) = tokio::sync::oneshot::channel();
@@ -569,7 +546,7 @@ mod tests {
             .is_none()
         {}
         {
-            let completion = on_turn_completed(&book, event(3));
+            let completion = record_completion(&book, &op.id, &agent, 3, output());
             tokio::pin!(completion);
             assert!(
                 tokio::time::timeout(std::time::Duration::from_millis(250), &mut completion)
@@ -578,7 +555,7 @@ mod tests {
             );
             release.send(())?;
             held.await??;
-            completion.await;
+            completion.await?;
         }
         assert!(book.workflow_turn_is_settled(&op.id).await?);
         assert!(matches!(

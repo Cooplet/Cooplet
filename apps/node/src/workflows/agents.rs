@@ -34,9 +34,7 @@ use crate::{
 mod journal;
 mod turns;
 
-pub(crate) use journal::{
-    AgentTurnResult, TurnCompletion, on_turn_completed, recover_run_once, verify_owned,
-};
+pub(crate) use journal::{AgentTurnResult, recover_run_once, verify_owned};
 pub(crate) use journal::{TurnDispatch, TurnWork, settle_problem, unavailable};
 pub(crate) use turns::{
     QueuedWorkflowTurn, check_schema, expire_workflow_message, find_workflow_queue,

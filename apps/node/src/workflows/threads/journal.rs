@@ -109,7 +109,8 @@ pub(super) async fn reserve(
                     "UPDATE operations SET state='accepted' WHERE operation_id=?1",
                     [operation.id.as_str()],
                 )?;
-                Reservation::Active { id: operation.id, dispatched: None }
+                let active = Reservation::Active { id: operation.id.clone(), dispatched: None };
+                return Ok(operation.confirm_reservation(WriteOutcome::new(active)));
             }
             ReceiptLookup::Pending { id, .. } => {
                 let id = OperationId::parse(&id).map_err(NodeError::internal)?;
@@ -173,7 +174,10 @@ pub(super) async fn begin_dispatch(
                 )
                 .into());
             }
-            Ok::<_, WriteError<NodeError>>(WriteOutcome::new(()))
+            Ok::<_, WriteError<NodeError>>(WriteOutcome::new(()).with_commit_witness(
+                "SELECT 1 FROM operations WHERE operation_id=?1 AND state='in_progress' AND result_json=?2",
+                [id.to_string().into(), staged.into()],
+            ))
         })
         .await?;
     Ok(())
@@ -184,11 +188,17 @@ pub(super) async fn reset_dispatch(state: &NodeState, operation: &Operation) -> 
     state
         .operations
         .finalize(move |tx| {
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE operations SET state='accepted',result_json=NULL,updated_at_ms=?2
              WHERE operation_id=?1 AND state='in_progress'",
                 params![id.as_str(), now_ms().map_err(NodeError::from)?],
             )?;
+            if changed == 1 {
+                return Ok(WriteOutcome::new(()).with_commit_witness(
+                    "SELECT 1 FROM operations WHERE operation_id=?1 AND state='accepted'",
+                    [id.to_string().into()],
+                ));
+            }
             Ok(WriteOutcome::new(()))
         })
         .await

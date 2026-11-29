@@ -61,7 +61,7 @@ pub(super) struct Observations {
 struct Turn {
     answer: Answer,
     schema: bool,
-    workflow: bool,
+    workflow_key: Option<String>,
     submitted_input: Option<SubmittedInput>,
     foreign_input: bool,
 }
@@ -76,7 +76,7 @@ struct Answer {
 struct Submitted {
     input: SubmittedInput,
     schema: bool,
-    workflow: bool,
+    workflow_key: Option<String>,
 }
 
 pub(super) enum SubmittedInput {
@@ -252,11 +252,16 @@ impl Observations {
         self.submitted.is_some()
     }
 
-    pub(super) fn begin_submit(&mut self, input: SubmittedInput, schema: bool, workflow: bool) {
+    pub(super) fn begin_submit(
+        &mut self,
+        input: SubmittedInput,
+        schema: bool,
+        workflow_key: Option<String>,
+    ) {
         self.submitted = Some(Submitted {
             input,
             schema,
-            workflow,
+            workflow_key,
         });
     }
 
@@ -271,7 +276,7 @@ impl Observations {
             if !self.is_completed(id) {
                 let turn = self.turn(id)?;
                 turn.schema = submitted.schema;
-                turn.workflow = submitted.workflow;
+                turn.workflow_key.clone_from(&submitted.workflow_key);
                 turn.submitted_input = Some(submitted.input);
                 foreign_input = turn.foreign_input;
                 if self.snapshot.active_turn.is_none() {
@@ -283,7 +288,10 @@ impl Observations {
                     && completion.turn_id == id
                 {
                     completion.turn.schema = submitted.schema;
-                    completion.turn.workflow = submitted.workflow;
+                    completion
+                        .turn
+                        .workflow_key
+                        .clone_from(&submitted.workflow_key);
                     foreign_input |= completion.turn.foreign_input;
                 }
             }
@@ -295,16 +303,20 @@ impl Observations {
         // activity on the same conversation. Apply the larger budget only to
         // the turn identified by the acknowledgement.
         for turn in self.turns.values() {
-            turn.answer.check_limit(turn.workflow)?;
+            turn.answer.check_limit(turn.workflow_key.is_some())?;
         }
         let deferred = std::mem::take(&mut self.deferred);
+        let mut published = Ok(());
         for entry in deferred {
-            match entry {
-                Deferred::Event(event) => self.emit(event)?,
-                Deferred::Completion(completion) => self.emit_completion(completion)?,
-            }
+            // Even if an earlier state projection filled its queue, hand the
+            // now-correlated terminal evidence to the owning workflow turn.
+            let result = match entry {
+                Deferred::Event(event) => self.emit(event),
+                Deferred::Completion(completion) => self.emit_completion(completion),
+            };
+            published = published.and(result);
         }
-        Ok(())
+        published
     }
 
     pub(super) fn publish_state(&mut self) -> ProtocolResult<()> {
@@ -396,7 +408,10 @@ impl Observations {
             }
         }
         if item["type"] == "agentMessage" {
-            let pending_workflow = self.submitted.as_ref().is_some_and(|turn| turn.workflow);
+            let pending_workflow = self
+                .submitted
+                .as_ref()
+                .is_some_and(|turn| turn.workflow_key.is_some());
             self.turn(turn_id)?.record_answer(item, pending_workflow)?;
         }
         Ok(())
@@ -415,7 +430,10 @@ impl Observations {
             return Ok(());
         }
         let mut track = self.turns.remove(id).unwrap_or_default();
-        let pending_workflow = self.submitted.as_ref().is_some_and(|turn| turn.workflow);
+        let pending_workflow = self
+            .submitted
+            .as_ref()
+            .is_some_and(|turn| turn.workflow_key.is_some());
         if let Some(items) = turn["items"].as_array() {
             for item in items {
                 track.record_answer(item, pending_workflow)?;
@@ -475,7 +493,7 @@ impl Observations {
         completion
             .turn
             .answer
-            .check_limit(completion.turn.workflow)?;
+            .check_limit(completion.turn.workflow_key.is_some())?;
         let (mut status, text) = completion
             .turn
             .answer
@@ -500,7 +518,7 @@ impl Observations {
         };
         self.emit(AdapterEventKind::TurnCompleted {
             native_turn_id: Some(completion.turn_id),
-            operation_key: None,
+            operation_key: completion.turn.workflow_key,
             status,
             text,
             structured,
@@ -522,7 +540,7 @@ impl Turn {
     fn record_answer(&mut self, item: &Value, pending_workflow: bool) -> ProtocolResult<()> {
         self.answer.record(
             item,
-            self.workflow || (pending_workflow && self.submitted_input.is_none()),
+            self.workflow_key.is_some() || (pending_workflow && self.submitted_input.is_none()),
         )
     }
 }
@@ -633,7 +651,11 @@ mod tests {
             let (snapshots, _snapshot) = watch::channel(Snapshot::default());
             let mut observed = Observations::new(1, "attach".into(), events, snapshots);
             observed.bind(&json!({"thread":{"id":"t","status":{"type":"idle"}}}))?;
-            observed.begin_submit(SubmittedInput::NamedOutput, false, workflow);
+            observed.begin_submit(
+                SubmittedInput::NamedOutput,
+                false,
+                workflow.then(|| "workflow-op".into()),
+            );
             let recorded = observed.item("early", &oversized_delivery);
             if workflow {
                 recorded?;
@@ -661,7 +683,7 @@ mod tests {
                 let (snapshots, _snapshot) = watch::channel(Snapshot::default());
                 let mut observed = Observations::new(1, "attach".into(), events, snapshots);
                 observed.bind(&json!({"thread":{"id":"t","status":{"type":"idle"}}}))?;
-                observed.begin_submit(SubmittedInput::NamedOutput, false, false);
+                observed.begin_submit(SubmittedInput::NamedOutput, false, None);
                 if before_ack {
                     observed.item("turn", &item)?;
                 }

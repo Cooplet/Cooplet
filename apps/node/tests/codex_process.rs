@@ -721,7 +721,10 @@ async fn app_server_fixture() -> Test {
                     .await?;
                     continue;
                 }
-                if mode == "workflow-held-result" {
+                if matches!(
+                    mode.as_str(),
+                    "workflow-held-result" | "workflow-crash-held-result"
+                ) {
                     fs::write(cwd.join("native-result-pending"), b"ready")?;
                     wait_for_fixture_release(&cwd, "release-native-result").await?;
                     send(
@@ -776,6 +779,17 @@ async fn app_server_fixture() -> Test {
                 };
                 send(&mut ws, json!({"method":"turn/completed","params":{"threadId":native_thread,
                     "turn":{"id":turn_id,"status":"completed","items":[{"type":"agentMessage","phase":"final_answer","text":text}]}}})).await?;
+                if mode == "workflow-crash-held-result" {
+                    // A round trip on this socket proves the adapter consumed the
+                    // preceding terminal frame while the SQLite writer is held.
+                    ws.send(Message::Ping(b"terminal".as_slice().into()))
+                        .await?;
+                    let pong = timeout(WAIT, ws.next())
+                        .await?
+                        .ok_or("missing terminal pong")??;
+                    assert!(matches!(pong, Message::Pong(_)));
+                    fs::write(cwd.join("terminal-received"), b"ready")?;
+                }
                 continue;
             }
             Some("turn/interrupt") if mode == "cancel-overloaded" => {

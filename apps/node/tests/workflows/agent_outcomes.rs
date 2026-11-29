@@ -122,6 +122,60 @@ async fn workflow_keeps_a_timely_native_result_while_the_journal_is_locked() -> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn workflow_crash_preserves_an_ephemeral_agents_accepted_output() -> Test {
+    let Some(runtime) = required_runtime().await? else {
+        return Ok(());
+    };
+    for workflow in [
+        EXISTING_AGENT.replace("MODE", "direct_now"),
+        RUN_ONCE.to_owned(),
+    ] {
+        let fixture = Fixture::new()?;
+        let (_daemon, client) =
+            start_fixture(&fixture, &runtime, "workflow-crash-held-result", &workflow).await?;
+        let id = start_run(&fixture).await?;
+        marker(&fixture, "native-result-pending").await?;
+        let worker = worker_group(&fixture, &id)?;
+        let agent: u32 = database(&fixture)?.query_row(
+            "SELECT runtime_pid FROM participants WHERE ephemeral_for_run_id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )?;
+        let writer = Connection::open_with_flags(
+            fixture.state.join("node.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        writer.busy_timeout(Duration::from_secs(5))?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+        fs::write(fixture.root.join("work/release-native-result"), b"go")?;
+        marker(&fixture, "terminal-received").await?;
+        signal(&worker.to_string(), "KILL")?;
+        // Cleanup stops the physical agent even while its receipt cannot be saved.
+        timeout(WAIT, async {
+            while process_alive(agent) {
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await?;
+        writer.execute_batch("ROLLBACK")?;
+        status_until(&client, &id, "interrupted").await?;
+        workflow_cli(&fixture, ["resume", id.as_str()], None).await?;
+        let completed = status_until(&client, &id, "completed").await?;
+        assert_eq!(completed["result"]["text"], "Hello");
+        assert_eq!(
+            fixture
+                .records()?
+                .iter()
+                .filter(|row| row["method"] == "turn/start")
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn workflow_direct_native_busy_is_a_known_failure() -> Test {
     let Some(runtime) = required_runtime().await? else {

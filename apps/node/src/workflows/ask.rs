@@ -236,10 +236,10 @@ fn begin_in_tx(
                     Vec::new()
                 }
             };
-            Ok(WriteOutcome::with_events(
-                Begin::Pending(operation.id, route),
+            Ok(operation.confirm_reservation(WriteOutcome::with_events(
+                Begin::Pending(operation.id.clone(), route),
                 events,
-            ))
+            )))
         }
     }
 }

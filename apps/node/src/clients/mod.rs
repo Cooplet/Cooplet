@@ -12,6 +12,7 @@ mod turn_input;
 
 pub use binding::*;
 pub use cooplet_protocol::{ApprovalAction, ApprovalDecision, ApprovalWait, ApprovalWaitKind};
+pub(crate) use event_stream::TurnOutput;
 pub use event_stream::{AdapterEventSender, AdapterEvents, adapter_event_channel};
 pub use pi::PiAdapter;
 pub use registry::AdapterRegistry;

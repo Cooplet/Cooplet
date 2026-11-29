@@ -442,13 +442,14 @@ fn send(
             schema,
             ..
         } => {
-            let workflow = purpose == crate::clients::TurnPurpose::Workflow;
+            let workflow_key =
+                (purpose == crate::clients::TurnPurpose::Workflow).then(|| operation_key.clone());
             let input = if named_output {
                 SubmittedInput::NamedOutput
             } else {
                 SubmittedInput::UserMessage(operation_key)
             };
-            observed.begin_submit(input, schema.is_some(), workflow);
+            observed.begin_submit(input, schema.is_some(), workflow_key);
         }
         Operation::Approval { .. } => {
             observed.approvals.consume_current();

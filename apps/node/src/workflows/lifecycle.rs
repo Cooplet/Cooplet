@@ -253,9 +253,9 @@ impl WorkflowService {
         let for_write = credential.clone();
         let admission = delegated_admission.clone();
         let shutdown = self.shutting_down.clone();
-        let receipt = self.operations.finalize(move |tx| -> store::WriteResult<_> {
+        let (receipt, reserved) = self.operations.finalize(move |tx| -> store::WriteResult<_> {
             if let Some(value) = op.lookup(tx)? {
-                return Ok(WriteOutcome::new(decode_receipt(value)?));
+                return Ok(WriteOutcome::new((decode_receipt(value)?, false)));
             }
             check_admission(&shutdown, admission.as_ref())?;
             let now = now_ms().map_err(NodeError::from)?;
@@ -289,8 +289,11 @@ impl WorkflowService {
             let receipt = RunReceipt { run_id: run.clone(), state: WorkflowRunState::Running };
             op.succeed(tx, now, &receipt)?;
             let event = store::append_started(tx, now, &run, &request.workflow_name, &op.actor_id)?;
-            Ok(WriteOutcome::with_events(receipt, vec![event]))
+            Ok(op.confirm_reservation(WriteOutcome::with_events((receipt, true), vec![event])))
         }).await?;
+        if !reserved {
+            return Ok(receipt);
+        }
         guard.mark_committed();
         self.spawn_attempt(
             &mut attempts,
@@ -364,9 +367,9 @@ impl WorkflowService {
         let boot = current_linux_boot_id();
         let for_write = credential.clone();
         let shutdown = self.shutting_down.clone();
-        let receipt = self.operations.finalize(move |tx| -> store::WriteResult<_> {
+        let (receipt, reserved) = self.operations.finalize(move |tx| -> store::WriteResult<_> {
             if let Some(value) = op.lookup(tx)? {
-                return Ok(WriteOutcome::new(decode_receipt(value)?));
+                return Ok(WriteOutcome::new((decode_receipt(value)?, false)));
             }
             check_admission(&shutdown, None)?;
             let now = now_ms().map_err(NodeError::from)?;
@@ -386,8 +389,11 @@ impl WorkflowService {
             let receipt = RunReceipt { run_id: id.clone(), state: WorkflowRunState::Running };
             op.succeed(tx, now, &receipt)?;
             let event = store::append_started(tx, now, &id, &name, &op.actor_id)?;
-            Ok(WriteOutcome::with_events(receipt, vec![event]))
+            Ok(op.confirm_reservation(WriteOutcome::with_events((receipt, true), vec![event])))
         }).await?;
+        if !reserved {
+            return Ok(receipt);
+        }
         guard.mark_committed();
         self.spawn_attempt(&mut attempts, attempt, credential, spec, None);
         Ok(receipt)

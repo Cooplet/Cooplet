@@ -151,7 +151,7 @@ pub(super) async fn run_existing_agent(
             }
             verify_owned(tx, &access_in_tx.run_id, &participant_in_tx)?;
             op_in_tx.reserve(tx, now, Some(participant_in_tx.as_str()))?;
-            Ok(WriteOutcome::new(None))
+            Ok(op_in_tx.confirm_reservation(WriteOutcome::new(None)))
         })
         .await?;
     if let Some(receipt) = receipt {
@@ -206,7 +206,14 @@ pub(super) async fn execute_direct(
     let slot = reserve_direct_slot(state, &live, operation, &input, &admission).await?;
     let turn = state
         .delivery
-        .prepare_workflow_turn(access, &participant, slot.generation(), operation, &input)
+        .prepare_workflow_turn(
+            access,
+            &participant,
+            slot.generation(),
+            operation,
+            &input,
+            &admission,
+        )
         .await?;
 
     TurnWork {
@@ -218,7 +225,7 @@ pub(super) async fn execute_direct(
         admission,
         queued: false,
     }
-    .execute(&state.workflows, &state.db, &state.operations, live, slot)
+    .execute(&state.workflows, &state.operations, live, slot)
     .await
     .map(|_| ())
     .map_err(|error| {

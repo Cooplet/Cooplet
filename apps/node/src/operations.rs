@@ -12,7 +12,7 @@ use cooplet_storage::{DbActor, ReadPool, StorageError, WriteError, WriteFailure,
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
 use crate::{
     error::{NodeError, Result},
@@ -77,7 +77,6 @@ pub struct OperationBook {
     db: DbActor,
     reads: ReadPool,
     active: Arc<Mutex<ActiveOperations>>,
-    workflow_completions: broadcast::Sender<OperationId>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -169,7 +168,6 @@ impl OperationBook {
             db,
             reads,
             active: Arc::default(),
-            workflow_completions: broadcast::channel(256).0,
             shutdown,
         }
     }
@@ -206,14 +204,7 @@ impl OperationBook {
         })
     }
 
-    pub(crate) fn subscribe_workflow_completions(&self) -> broadcast::Receiver<OperationId> {
-        self.workflow_completions.subscribe()
-    }
-
-    pub(crate) fn notify_workflow_completion(&self, operation: OperationId) {
-        let _ = self.workflow_completions.send(operation);
-    }
-
+    #[cfg(test)]
     pub(crate) async fn workflow_turn_is_settled(&self, id: &OperationId) -> Result<bool> {
         let id = id.clone();
         Ok(self
@@ -365,30 +356,6 @@ impl OperationBook {
             .await?
     }
 
-    /// Keep the native-effect lease while resolving an ambiguous reservation.
-    /// On recovery the transaction must recognize its own committed reservation
-    /// before attempting a fresh admission. Native I/O happens after this returns.
-    pub(crate) async fn reserve_native<T, F>(&self, recover: bool, reserve: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: Fn(
-                &Transaction<'_>,
-                bool,
-            ) -> std::result::Result<WriteOutcome<T>, WriteError<NodeError>>
-            + Send
-            + Sync
-            + 'static,
-    {
-        let reserve = Arc::new(reserve);
-        let initial = reserve.clone();
-        match self.db.write(move |tx| initial(tx, false)).await {
-            Err(WriteFailure::Storage(
-                StorageError::CommitFailed(_) | StorageError::WriteOutcomeUnknown,
-            )) if recover => self.record_proof(move |tx| reserve(tx, true)).await,
-            result => result.map_err(Into::into),
-        }
-    }
-
     /// Retain an observed outcome while waiting for the local journal.
     /// The transaction must be idempotent across an ambiguous commit.
     pub(crate) async fn record_proof<T, F>(&self, write: F) -> Result<T>
@@ -461,6 +428,14 @@ impl OperationBook {
 }
 
 impl Operation {
+    /// Attach only to the transaction that inserted this globally unique ID.
+    pub(crate) fn confirm_reservation<T>(&self, outcome: WriteOutcome<T>) -> WriteOutcome<T> {
+        outcome.with_commit_witness(
+            "SELECT 1 FROM operations WHERE operation_id = ?1",
+            [self.id.to_string().into()],
+        )
+    }
+
     pub(crate) fn owns_pending(&self, conn: &Connection, resource: &str) -> Result<bool> {
         Ok(
             matches!(self.lookup_state(conn)?, ReceiptLookup::Pending { id, resource_id: Some(owner) }

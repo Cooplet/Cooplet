@@ -244,7 +244,19 @@ pub(super) fn publish_identity(
         ParticipantState::Idle,
         "workflow_started",
     )?;
-    Ok(WriteOutcome::with_events((), vec![notice]))
+    Ok(WriteOutcome::with_events((), vec![notice]).with_commit_witness(
+        "SELECT 1 FROM workflow_runs r JOIN participant_credentials c ON c.workflow_run_id = r.run_id
+         WHERE r.run_id = ?1 AND c.token_id = ?2 AND c.principal_kind = 'workflow_run'
+           AND c.revoked_at_ms IS NULL AND r.state = 'running'
+           AND r.runner_pid = ?3 AND r.runner_pgid = ?4 AND r.runner_start_token = ?5",
+        [
+            access.run_id.to_string().into(),
+            access.token_id.to_string().into(),
+            i64::from(process.pid).into(),
+            i64::from(process.pgid).into(),
+            process.start_token.clone().into(),
+        ],
+    ))
 }
 
 pub(crate) fn retire_workflow_address(
@@ -391,7 +403,7 @@ pub(super) fn begin_cancel(
                 state,
             };
             op.succeed(tx, now, &receipt)?;
-            Ok(WriteOutcome::new(Some(receipt)))
+            Ok(op.confirm_reservation(WriteOutcome::new(Some(receipt))))
         }
         WorkflowRunState::Completed | WorkflowRunState::Failed => Err(NodeError::new(
             ErrorCode::OperationConflict,
@@ -410,7 +422,7 @@ pub(super) fn begin_cancel(
                 state: WorkflowRunState::Cancelled,
             };
             let events = persist_terminal(tx, now, &receipt, &name, None, None)?;
-            Ok(WriteOutcome::with_events(Some(receipt), events))
+            Ok(op.confirm_reservation(WriteOutcome::with_events(Some(receipt), events)))
         }
         WorkflowRunState::Running | WorkflowRunState::Interrupted => {
             let worker_gone = state == WorkflowRunState::Interrupted
@@ -430,7 +442,7 @@ pub(super) fn begin_cancel(
             if let Some(fence) = fence {
                 fence.interrupt_before_commit();
             }
-            Ok(WriteOutcome::new(None))
+            Ok(op.confirm_reservation(WriteOutcome::new(None)))
         }
     }
 }

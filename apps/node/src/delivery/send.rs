@@ -1034,6 +1034,15 @@ impl Attempt {
             None
         };
         let operation = self.operation.clone();
+        let workflow_send = self.workflow.is_some();
+        let new_message = |prepared, events| {
+            let outcome = WriteOutcome::with_events(prepared, events);
+            if workflow_send {
+                operation.confirm_reservation(outcome)
+            } else {
+                outcome
+            }
+        };
         let hub_parent = self.input.in_reply_to.clone();
         let attachments = match &self.hub {
             Some(hub) => hub
@@ -1118,10 +1127,7 @@ impl Attempt {
                 prepared_at: now,
                 workflow: self.workflow,
             };
-            return Ok(WriteOutcome::with_events(
-                Prepared::Direct(Box::new(work)),
-                events,
-            ));
+            return Ok(new_message(Prepared::Direct(Box::new(work)), events));
         }
         if let Some(ttl) = ttl {
             let input = turn()?;
@@ -1140,10 +1146,7 @@ impl Attempt {
             )?;
         }
         operation.succeed(tx, now, &receipt)?;
-        Ok(WriteOutcome::with_events(
-            Prepared::Done(Ok(receipt)),
-            events,
-        ))
+        Ok(new_message(Prepared::Done(Ok(receipt)), events))
     }
 
     fn initial_state(

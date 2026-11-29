@@ -354,6 +354,10 @@ cooplet workflow cancel "$run_id"
 cooplet workflow resume "$run_id"
 ```
 
+If SQLite reports an error while committing a new start or resume, Node checks
+the operation it just reserved before handing the attempt to a worker. Repeating
+the command with the same operation key returns the original receipt.
+
 Only interrupted runs with verified process cleanup can resume. Cancel stops
 the worker and its managed ephemeral agents. Resume keeps the original input
 and run ID. As it reaches each step, it looks up the saved value by key in
@@ -368,7 +372,8 @@ idempotency guarantees.
 For agent turns, `timeout_ms` limits how long the adapter waits for a result.
 If it accepts a matching result before that deadline, the operation stays
 pending until SQLite records it. The step then receives that result even if
-the agent has since exited.
+the agent or the workflow worker has since exited. If the Node itself exits
+before saving the result, recovery can report `delivery_unknown`.
 
 A local workflow's `ask()` goes to the Node operator. A Hub-launched run asks
 the initiating principal's verified Hub mailbox. A workflow can run without an

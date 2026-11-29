@@ -1,19 +1,12 @@
 use std::sync::{
-    Arc, Mutex, OnceLock, Weak,
+    Arc, Mutex, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
 use cooplet_protocol::{ParticipantId, ParticipantState};
 use cooplet_storage::WriteOutcome;
 use futures_util::FutureExt;
-use serde_json::Value;
 use tokio::sync::watch;
-
-use crate::now_ms;
-use crate::{
-    operations::OperationBook,
-    workflows::agents::{TurnCompletion, on_turn_completed},
-};
 
 use super::{
     QueueWakeup, Service, lock,
@@ -21,9 +14,10 @@ use super::{
 };
 use crate::clients::{
     AdapterCapabilities, AdapterEventKind, AdapterEvents, ClientAdapter, ParticipantRuntimeState,
-    SessionHandle, SubmitOutcome, SubmitTurnRequest, TurnFinishStatus, TurnPurpose,
-    event_stream::TerminalProgress,
+    SessionHandle, SubmitOutcome, SubmitTurnRequest, TurnPurpose,
+    event_stream::{TerminalRouter, WorkflowTerminal},
 };
+use crate::now_ms;
 
 const MAX_EARLY_EVENTS: usize = 256;
 const SUBMIT_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -44,8 +38,7 @@ pub struct LiveSession {
     state: Mutex<SessionState>,
     wakeup: Option<QueueWakeup>,
     disconnected: watch::Sender<()>,
-    workflow_operations: OnceLock<OperationBook>,
-    terminal_progress: OnceLock<TerminalProgress>,
+    terminals: TerminalRouter,
 }
 
 struct SessionState {
@@ -72,46 +65,9 @@ enum Phase {
         operation_key: String,
         submitted: bool,
         early_events: Vec<SlotEvent>,
-        early_completions: Vec<DeferredTurnCompletion>,
     },
     Running(Run),
-    Fenced(Option<FencedSubmission>),
-}
-
-struct FencedSubmission {
-    slot_id: u64,
-    operation_key: String,
-    early_completions: Vec<DeferredTurnCompletion>,
-}
-
-struct DeferredTurnCompletion {
-    native_turn_id: Option<String>,
-    operation_key: Option<String>,
-    status: TurnFinishStatus,
-    text: String,
-    structured: Option<Value>,
-}
-
-impl DeferredTurnCompletion {
-    fn as_turn_completion<'a>(
-        &'a self,
-        participant_id: &'a ParticipantId,
-        generation: u64,
-    ) -> Option<TurnCompletion<'a>> {
-        Some(TurnCompletion {
-            participant_id,
-            generation,
-            operation_key: self.operation_key.as_deref()?,
-            status: self.status,
-            text: &self.text,
-            structured: self.structured.as_ref(),
-        })
-    }
-}
-
-struct FinishPlan {
-    deferred: Vec<DeferredTurnCompletion>,
-    disconnect: bool,
+    Fenced,
 }
 
 struct Run {
@@ -145,17 +101,6 @@ impl Run {
             completed: false,
             idle: false,
         }
-    }
-
-    fn correlate_completion(&self, completion: &mut DeferredTurnCompletion) -> bool {
-        let matches = self.matches_completion(
-            completion.native_turn_id.as_deref(),
-            completion.operation_key.as_deref(),
-        );
-        if matches && completion.operation_key.is_none() {
-            completion.operation_key = Some(self.operation_key.clone());
-        }
-        matches
     }
 
     fn matches_completion(&self, turn_id: Option<&str>, operation_key: Option<&str>) -> bool {
@@ -193,12 +138,6 @@ impl Run {
     }
 }
 
-struct RecordOutcome {
-    purpose: TurnPurpose,
-    early_limit_exceeded: bool,
-    immediate_completion: Option<DeferredTurnCompletion>,
-}
-
 impl LiveSession {
     pub(super) fn new(
         adapter: Arc<dyn ClientAdapter>,
@@ -206,6 +145,7 @@ impl LiveSession {
         capabilities: AdapterCapabilities,
         current: ParticipantState,
         wakeup: Option<QueueWakeup>,
+        terminals: TerminalRouter,
     ) -> Self {
         let persisted = handle.persisted();
         Self {
@@ -224,37 +164,20 @@ impl LiveSession {
                 phase: Phase::Open,
             }),
             disconnected: watch::channel(()).0,
-            workflow_operations: OnceLock::new(),
-            terminal_progress: OnceLock::new(),
+            terminals,
         }
     }
 
-    pub(super) fn set_workflow_operations(
+    pub(crate) fn workflow_terminal(
         &self,
-        operations: OperationBook,
-        progress: TerminalProgress,
-    ) {
-        let _ = self.terminal_progress.set(progress);
-        let _ = self.workflow_operations.set(operations);
-    }
-
-    pub(crate) async fn drain_terminal_events(&self) {
-        if let Some(progress) = self.terminal_progress.get() {
-            progress.drain().await;
-        }
+        operation_key: String,
+        admission: cooplet_platform::AdmissionGuard,
+    ) -> WorkflowTerminal {
+        self.terminals.begin(operation_key, admission)
     }
 
     pub(crate) fn workflow_disconnect(&self) -> watch::Receiver<()> {
         self.event_stop()
-    }
-
-    async fn workflow_complete(&self, completion: DeferredTurnCompletion) {
-        if let (Some(operations), Some(event)) = (
-            self.workflow_operations.get(),
-            completion.as_turn_completion(&self.id, self.generation),
-        ) {
-            on_turn_completed(operations, event).await;
-        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -319,7 +242,6 @@ impl LiveSession {
             operation_key: operation_key.into(),
             submitted: false,
             early_events: Vec::new(),
-            early_completions: Vec::new(),
         };
         Ok(SubmitSlot {
             purpose,
@@ -334,7 +256,7 @@ impl LiveSession {
 
     fn observe(&self, event_seq: u64, changes_runtime: bool) -> bool {
         let mut state = lock(&self.state);
-        if matches!(state.phase, Phase::Fenced(_)) || state.last_event_seq >= event_seq {
+        if matches!(state.phase, Phase::Fenced) || state.last_event_seq >= event_seq {
             return false;
         }
         if changes_runtime {
@@ -345,20 +267,10 @@ impl LiveSession {
         true
     }
 
-    fn record(
-        &self,
-        event_seq: u64,
-        current: Option<ParticipantState>,
-        event: SlotEvent,
-        mut completion: Option<DeferredTurnCompletion>,
-    ) -> RecordOutcome {
+    fn record(&self, event_seq: u64, current: Option<ParticipantState>, event: SlotEvent) -> bool {
         let mut state = lock(&self.state);
-        if matches!(state.phase, Phase::Fenced(_)) || state.last_event_seq >= event_seq {
-            return RecordOutcome {
-                purpose: TurnPurpose::Delivery,
-                early_limit_exceeded: false,
-                immediate_completion: None,
-            };
+        if matches!(state.phase, Phase::Fenced) || state.last_event_seq >= event_seq {
+            return false;
         }
         state.last_event_seq = event_seq;
         if let Some(current) = current {
@@ -374,91 +286,39 @@ impl LiveSession {
                 ..
             } if early_events.len() >= MAX_EARLY_EVENTS => {
                 state.current = ParticipantState::Unknown;
-                state.phase = Phase::Fenced(None);
-                RecordOutcome {
-                    purpose: TurnPurpose::Delivery,
-                    early_limit_exceeded: true,
-                    immediate_completion: None,
-                }
+                state.phase = Phase::Fenced;
+                return true;
             }
             Phase::Submitting {
                 submitted: true,
                 early_events,
-                early_completions,
                 ..
-            } => {
-                early_events.push(event);
-                if let Some(completion) = completion {
-                    early_completions.push(completion);
-                }
-                RecordOutcome {
-                    purpose: TurnPurpose::Delivery,
-                    early_limit_exceeded: false,
-                    immediate_completion: None,
-                }
-            }
+            } => early_events.push(event),
             Phase::Running(run) => {
-                let purpose = run.purpose;
-                if purpose == TurnPurpose::Workflow {
-                    completion = completion.filter(|completion| {
-                        run.matches_completion(
-                            completion.native_turn_id.as_deref(),
-                            completion.operation_key.as_deref(),
-                        )
-                    });
-                }
-                if let Some(completion) = &mut completion {
-                    run.correlate_completion(completion);
-                }
                 if run.apply(event) {
                     state.phase = Phase::Open;
                 }
-                RecordOutcome {
-                    purpose,
-                    early_limit_exceeded: false,
-                    immediate_completion: completion,
-                }
             }
-            _ => RecordOutcome {
-                purpose: TurnPurpose::Delivery,
-                early_limit_exceeded: false,
-                immediate_completion: completion,
-            },
+            _ => (),
         }
+        false
     }
 
     pub(super) fn disconnect(&self) {
+        self.terminals.disconnect();
         self.fence();
         self.disconnected.send_replace(());
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn is_fenced(&self) -> bool {
-        matches!(lock(&self.state).phase, Phase::Fenced(_))
+        matches!(lock(&self.state).phase, Phase::Fenced)
     }
 
     fn fence(&self) {
         let mut state = lock(&self.state);
         state.current = ParticipantState::Unknown;
-        if matches!(state.phase, Phase::Fenced(_)) {
-            return;
-        }
-        if let Phase::Submitting {
-            slot_id,
-            operation_key,
-            early_completions,
-            submitted: true,
-            ..
-        } = std::mem::replace(&mut state.phase, Phase::Fenced(None))
-            && !early_completions.is_empty()
-        {
-            // A ready ACK may still finish this exact slot after stream loss.
-            state.phase = Phase::Fenced(Some(FencedSubmission {
-                slot_id,
-                operation_key,
-                early_completions,
-            }));
-        }
+        state.phase = Phase::Fenced;
     }
 
     pub(super) fn wake_if_idle(&self) {
@@ -525,11 +385,6 @@ impl SubmitSlot {
         if !still_live {
             return SubmitOutcome::Unavailable("session closed before submit".into());
         }
-        if let Some(progress) = self.live.terminal_progress.get() {
-            progress.set_workflow(
-                (self.purpose == TurnPurpose::Workflow).then(|| request.admission.clone()),
-            );
-        }
         self.native_started = true;
         let admission = request.admission.clone();
         let started = AtomicBool::new(false);
@@ -573,76 +428,23 @@ impl SubmitSlot {
         }
     }
 
-    fn apply_finish(&mut self, outcome: &SubmitOutcome, approval_current: bool) -> FinishPlan {
+    fn apply_finish(&mut self, outcome: &SubmitOutcome, approval_current: bool) -> bool {
         self.finished = true;
         let mut state = lock(&self.live.state);
-        if let Phase::Fenced(fenced) = &mut state.phase
-            && fenced
-                .as_ref()
-                .is_some_and(|submission| submission.slot_id == self.slot_id)
-        {
-            let deferred = match (fenced.take(), outcome) {
-                (Some(submission), SubmitOutcome::Accepted { native_turn_id }) => {
-                    let run = Run::new(
-                        self.purpose,
-                        submission.operation_key,
-                        native_turn_id.clone(),
-                    );
-                    submission
-                        .early_completions
-                        .into_iter()
-                        .filter_map(|mut completion| {
-                            run.correlate_completion(&mut completion)
-                                .then_some(completion)
-                        })
-                        .collect()
-                }
-                (Some(submission), SubmitOutcome::Unknown(_))
-                    if self.purpose == TurnPurpose::Workflow =>
-                {
-                    explicitly_confirmed(submission.early_completions, &submission.operation_key)
-                }
-                _ => Vec::new(),
-            };
-            return FinishPlan {
-                deferred,
-                disconnect: false,
-            };
-        }
-        let Phase::Submitting { slot_id, .. } = &state.phase else {
-            return FinishPlan {
-                deferred: Vec::new(),
-                disconnect: false,
-            };
-        };
-        if *slot_id != self.slot_id {
-            return FinishPlan {
-                deferred: Vec::new(),
-                disconnect: false,
-            };
+        if !matches!(state.phase, Phase::Submitting { slot_id, .. } if slot_id == self.slot_id) {
+            return false;
         }
         let Phase::Submitting {
             operation_key,
             early_events,
-            mut early_completions,
             ..
         } = std::mem::replace(&mut state.phase, Phase::Open)
         else {
-            return FinishPlan {
-                deferred: Vec::new(),
-                disconnect: false,
-            };
+            return false;
         };
         match outcome {
             SubmitOutcome::Accepted { native_turn_id } => {
                 let mut run = Run::new(self.purpose, operation_key, native_turn_id.clone());
-                if self.purpose == TurnPurpose::Workflow {
-                    early_completions.retain_mut(|completion| run.correlate_completion(completion));
-                } else {
-                    for completion in &mut early_completions {
-                        run.correlate_completion(completion);
-                    }
-                }
                 let mut opens = false;
                 for event in early_events {
                     opens = run.apply(event);
@@ -650,26 +452,12 @@ impl SubmitSlot {
                 if !opens || state.current != ParticipantState::Idle {
                     state.phase = Phase::Running(run);
                 }
-                FinishPlan {
-                    deferred: if state.current != ParticipantState::Unknown {
-                        early_completions
-                    } else {
-                        Vec::new()
-                    },
-                    disconnect: false,
-                }
+                false
             }
             SubmitOutcome::Unknown(_) => {
                 state.current = ParticipantState::Unknown;
-                state.phase = Phase::Fenced(None);
-                FinishPlan {
-                    deferred: if self.purpose == TurnPurpose::Workflow {
-                        explicitly_confirmed(early_completions, &operation_key)
-                    } else {
-                        Vec::new()
-                    },
-                    disconnect: true,
-                }
+                state.phase = Phase::Fenced;
+                true
             }
             SubmitOutcome::AwaitingApproval(_) => {
                 state.apply_approval_ack(self.submitted_after_seq, approval_current);
@@ -683,14 +471,7 @@ impl SubmitSlot {
                     state.waiting_for_idle =
                         !(early_idle && state.current == ParticipantState::Idle);
                 }
-                FinishPlan {
-                    deferred: if state.current != ParticipantState::Unknown {
-                        early_completions
-                    } else {
-                        Vec::new()
-                    },
-                    disconnect: false,
-                }
+                false
             }
             SubmitOutcome::Busy => {
                 // A fresh Idle can arrive while the negative ACK is pending.
@@ -698,47 +479,19 @@ impl SubmitSlot {
                     .iter()
                     .any(|event| matches!(event, SlotEvent::Idle));
                 state.waiting_for_idle = !(early_idle && state.current == ParticipantState::Idle);
-                FinishPlan {
-                    deferred: if state.current != ParticipantState::Unknown {
-                        early_completions
-                    } else {
-                        Vec::new()
-                    },
-                    disconnect: false,
-                }
+                false
             }
-            _ => FinishPlan {
-                deferred: if state.current != ParticipantState::Unknown {
-                    early_completions
-                } else {
-                    Vec::new()
-                },
-                disconnect: false,
-            },
+            _ => false,
         }
     }
 
     pub async fn finish(mut self, outcome: &SubmitOutcome, approval_current: bool) {
-        let plan = self.apply_finish(outcome, approval_current);
-        if self.purpose == TurnPurpose::Workflow {
-            for completion in plan.deferred {
-                self.live.workflow_complete(completion).await;
-            }
-        }
-        if plan.disconnect {
-            self.live.disconnected.send_replace(());
+        if self.apply_finish(outcome, approval_current) {
+            self.live.disconnect();
         } else {
             self.live.wake_if_idle();
         }
     }
-}
-
-fn explicitly_confirmed(
-    mut completions: Vec<DeferredTurnCompletion>,
-    key: &str,
-) -> Vec<DeferredTurnCompletion> {
-    completions.retain(|completion| completion.operation_key.as_deref() == Some(key));
-    completions
 }
 
 impl Drop for SubmitSlot {
@@ -755,14 +508,14 @@ impl Drop for SubmitSlot {
             }
             if self.native_started {
                 state.current = ParticipantState::Unknown;
-                state.phase = Phase::Fenced(None);
+                state.phase = Phase::Fenced;
                 fenced = true;
             } else {
                 state.phase = Phase::Open;
             }
         }
         if fenced {
-            self.live.disconnected.send_replace(());
+            self.live.disconnect();
         } else if self.wake_on_drop {
             self.live.wake_if_idle();
         }
@@ -779,12 +532,12 @@ pub(super) async fn run_events(
         let event = tokio::select! {
             biased;
             _ = disconnected.changed() => return,
-            event = events.recv_for_runtime() => event,
+            event = events.recv() => event,
         };
         let Some(service) = service.upgrade() else {
             return;
         };
-        let Some((event, timely_terminal)) = event else {
+        let Some(event) = event else {
             mark_unknown(&service, &live, "event_stream_closed").await;
             return;
         };
@@ -825,9 +578,6 @@ pub(super) async fn run_events(
             }
         };
         if !live.observe(event.event_seq, current.is_some() || reason.is_some()) {
-            if timely_terminal {
-                events.handled_terminal(event.event_seq);
-            }
             continue;
         }
         if let Some(reason) = reason {
@@ -854,35 +604,9 @@ pub(super) async fn run_events(
                 return;
             }
         }
-        let completion = match event.kind {
-            AdapterEventKind::TurnCompleted {
-                native_turn_id,
-                operation_key,
-                status,
-                text,
-                structured,
-            } if timely_terminal => Some(DeferredTurnCompletion {
-                native_turn_id,
-                operation_key,
-                status,
-                text,
-                structured,
-            }),
-            _ => None,
-        };
-        let recorded = live.record(event.event_seq, current, slot_event, completion);
-        if recorded.early_limit_exceeded {
+        if live.record(event.event_seq, current, slot_event) {
             mark_unknown(&service, &live, "early_event_limit").await;
             return;
-        }
-        if let Some(completion) = recorded.immediate_completion
-            && recorded.purpose == TurnPurpose::Workflow
-            && live.state() != ParticipantState::Unknown
-        {
-            live.workflow_complete(completion).await;
-        }
-        if timely_terminal {
-            events.handled_terminal(event.event_seq);
         }
         live.wake_if_idle();
     }
@@ -1230,13 +954,14 @@ mod tests {
             crate::clients::AdapterCapabilities::default(),
             ParticipantState::Idle,
             None,
+            super::TerminalRouter::default(),
         )))
     }
 
     #[test]
     fn thread_can_retry_if_the_durable_idle_event_outruns_the_live_slot() -> SessionTestResult {
         let live = live_session()?;
-        live.record(1, Some(ParticipantState::Working), SlotEvent::Working, None);
+        live.record(1, Some(ParticipantState::Working), SlotEvent::Working);
         assert!(matches!(
             live.try_thread_submit("working"),
             Err(super::SlotDenial::Busy)
@@ -1252,7 +977,7 @@ mod tests {
             Err(super::SlotDenial::Busy)
         ));
 
-        live.record(2, Some(ParticipantState::Idle), SlotEvent::Idle, None);
+        live.record(2, Some(ParticipantState::Idle), SlotEvent::Idle);
         let slot = live
             .try_thread_submit("idle")
             .map_err(|error| format!("{error:?}"))?;
@@ -1333,10 +1058,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ready_ack_and_its_early_terminal_survive_event_stream_loss() -> SessionTestResult {
-        use super::{DeferredTurnCompletion, SubmitOutcome, SubmitTurnRequest, TurnFinishStatus};
+    async fn ready_ack_survives_event_stream_loss() -> SessionTestResult {
+        use super::{SubmitOutcome, SubmitTurnRequest};
         use cooplet_platform::AdmissionGuard;
-        use serde_json::json;
         use std::{
             future::Future,
             task::{Context, Poll, Waker},
@@ -1365,24 +1089,6 @@ mod tests {
                     .poll(&mut Context::from_waker(Waker::noop())),
                 Poll::Pending
             ));
-            for (seq, id) in [(1, "unrelated"), (2, "acknowledged")] {
-                let recorded = live.record(
-                    seq,
-                    None,
-                    SlotEvent::Completed {
-                        turn_id: Some(id.into()),
-                        operation_key: None,
-                    },
-                    Some(DeferredTurnCompletion {
-                        native_turn_id: Some(id.into()),
-                        operation_key: None,
-                        status: TurnFinishStatus::Completed,
-                        text: id.into(),
-                        structured: Some(json!({"id": id})),
-                    }),
-                );
-                assert!(recorded.immediate_completion.is_none());
-            }
             ack.send(SubmitOutcome::Accepted {
                 native_turn_id: Some("acknowledged".into()),
             })
@@ -1395,12 +1101,7 @@ mod tests {
             matches!(&outcome, SubmitOutcome::Accepted {native_turn_id: Some(id)} if id == "acknowledged")
         );
         assert!(admission.is_expired());
-        let plan = slot.apply_finish(&outcome, false);
-        assert!(!plan.disconnect);
-        assert_eq!(plan.deferred.len(), 1);
-        let terminal = &plan.deferred[0];
-        assert_eq!(terminal.operation_key.as_deref(), Some("simultaneous-ack"));
-        assert_eq!(terminal.structured, Some(json!({"id":"acknowledged"})));
+        assert!(!slot.apply_finish(&outcome, false));
         assert_eq!(live.state(), ParticipantState::Unknown);
         assert!(live.try_submit("later").is_err());
         Ok(())
@@ -1438,84 +1139,6 @@ mod tests {
         live.disconnect();
         assert!(matches!(submit.await, super::SubmitOutcome::Unavailable(_)));
         assert_eq!(live.state(), ParticipantState::Unknown);
-        Ok(())
-    }
-
-    #[test]
-    fn early_turn_completed_during_submit_resolves_operation_key_on_finish() -> SessionTestResult {
-        let live = live_session()?;
-        let mut slot = live
-            .try_submit("op-early")
-            .map_err(|denied| format!("slot denied: {denied:?}"))?;
-
-        // Before submit_turn starts, an unrelated completion is not deferred.
-        let pre_submit = live.record(
-            1,
-            None,
-            SlotEvent::Completed {
-                turn_id: Some("old-turn".into()),
-                operation_key: None,
-            },
-            Some(super::DeferredTurnCompletion {
-                native_turn_id: Some("old-turn".into()),
-                operation_key: None,
-                status: crate::clients::TurnFinishStatus::Completed,
-                text: "previous".into(),
-                structured: None,
-            }),
-        );
-        assert!(pre_submit.immediate_completion.is_some());
-
-        // Mark submit as started (as SubmitSlot::submit does before calling the adapter).
-        {
-            let mut state = super::lock(&live.state);
-            if let Phase::Submitting { submitted, .. } = &mut state.phase {
-                *submitted = true;
-            }
-        }
-        let early_match = live.record(
-            2,
-            None,
-            SlotEvent::Completed {
-                turn_id: Some("turn-42".into()),
-                operation_key: None,
-            },
-            Some(super::DeferredTurnCompletion {
-                native_turn_id: Some("turn-42".into()),
-                operation_key: None,
-                status: crate::clients::TurnFinishStatus::Completed,
-                text: "done".into(),
-                structured: None,
-            }),
-        );
-        assert!(early_match.immediate_completion.is_none());
-        let early_foreign = live.record(
-            3,
-            None,
-            SlotEvent::Completed {
-                turn_id: Some("other-turn".into()),
-                operation_key: None,
-            },
-            Some(super::DeferredTurnCompletion {
-                native_turn_id: Some("other-turn".into()),
-                operation_key: None,
-                status: crate::clients::TurnFinishStatus::Completed,
-                text: "other".into(),
-                structured: None,
-            }),
-        );
-        assert!(early_foreign.immediate_completion.is_none());
-
-        let plan = slot.apply_finish(
-            &crate::clients::SubmitOutcome::Accepted {
-                native_turn_id: Some("turn-42".into()),
-            },
-            false,
-        );
-        assert!(!plan.disconnect);
-        assert_eq!(plan.deferred.len(), 2);
-        assert_eq!(plan.deferred[0].operation_key.as_deref(), Some("op-early"));
-        assert_eq!(plan.deferred[1].operation_key, None);
         Ok(())
     }
 
@@ -1565,47 +1188,24 @@ mod tests {
             .try_submit("op-uncorrelated")
             .map_err(|denied| format!("slot denied: {denied:?}"))?;
         for seq in 1..=300u64 {
-            let outcome = live.record(seq, None, SlotEvent::Other, None);
-            assert!(!outcome.early_limit_exceeded);
+            assert!(!live.record(seq, None, SlotEvent::Other));
         }
-        assert!(
-            live.record(
-                301,
-                Some(ParticipantState::Working),
-                SlotEvent::Working,
-                None
-            )
-            .immediate_completion
-            .is_none()
-        );
-        assert!(
-            live.record(
-                302,
-                None,
-                SlotEvent::Completed {
-                    turn_id: None,
-                    operation_key: None,
-                },
-                Some(super::DeferredTurnCompletion {
-                    native_turn_id: None,
-                    operation_key: None,
-                    status: crate::clients::TurnFinishStatus::Completed,
-                    text: "old".into(),
-                    structured: None,
-                }),
-            )
-            .immediate_completion
-            .is_some()
-        );
-        live.record(303, Some(ParticipantState::Idle), SlotEvent::Idle, None);
-        let plan = slot.apply_finish(
-            &crate::clients::SubmitOutcome::Accepted {
-                native_turn_id: None,
+        live.record(301, Some(ParticipantState::Working), SlotEvent::Working);
+        live.record(
+            302,
+            None,
+            SlotEvent::Completed {
+                turn_id: None,
+                operation_key: None,
             },
-            false,
         );
-        assert!(!plan.disconnect);
-        assert!(plan.deferred.is_empty());
+        live.record(303, Some(ParticipantState::Idle), SlotEvent::Idle);
+        assert!(!slot.apply_finish(
+            &crate::clients::SubmitOutcome::Accepted {
+                native_turn_id: None
+            },
+            false
+        ));
         assert!(matches!(super::lock(&live.state).phase, Phase::Running(_)));
 
         // 2. Pre-submit Idle must not clear waiting_for_idle on a subsequent Busy ACK.
@@ -1613,9 +1213,8 @@ mod tests {
         let mut slot_busy = live_busy
             .try_submit("op-busy")
             .map_err(|denied| format!("slot denied: {denied:?}"))?;
-        live_busy.record(1, Some(ParticipantState::Idle), SlotEvent::Idle, None);
-        let plan_busy = slot_busy.apply_finish(&crate::clients::SubmitOutcome::Busy, false);
-        assert!(!plan_busy.disconnect);
+        live_busy.record(1, Some(ParticipantState::Idle), SlotEvent::Idle);
+        assert!(!slot_busy.apply_finish(&crate::clients::SubmitOutcome::Busy, false));
         assert!(super::lock(&live_busy.state).waiting_for_idle);
         Ok(())
     }
@@ -1630,7 +1229,7 @@ mod tests {
 
         // A pre-submit runtime Idle event commits before SubmitSlot::submit runs.
         assert!(live.observe(1, true));
-        live.record(1, Some(ParticipantState::Idle), SlotEvent::Idle, None);
+        live.record(1, Some(ParticipantState::Idle), SlotEvent::Idle);
         let _ = slot
             .submit(crate::clients::SubmitTurnRequest {
                 purpose: TurnPurpose::Delivery,
@@ -1651,8 +1250,7 @@ mod tests {
             can_respond_remotely: true,
             action_hint: None,
         };
-        let plan = slot.apply_finish(&crate::clients::SubmitOutcome::AwaitingApproval(wait), true);
-        assert!(!plan.disconnect);
+        assert!(!slot.apply_finish(&crate::clients::SubmitOutcome::AwaitingApproval(wait), true));
         assert_eq!(live.state(), ParticipantState::AwaitingApproval);
 
         // An announced (in-flight, not yet recorded) seq still fences the ACK.
@@ -1661,7 +1259,7 @@ mod tests {
             .try_submit("op-inflight")
             .map_err(|denied| format!("slot denied: {denied:?}"))?;
         assert!(live_inflight.observe(1, true));
-        live_inflight.record(1, Some(ParticipantState::Idle), SlotEvent::Idle, None);
+        live_inflight.record(1, Some(ParticipantState::Idle), SlotEvent::Idle);
         assert!(live_inflight.observe(2, true));
         let _ = slot_inflight
             .submit(crate::clients::SubmitTurnRequest {

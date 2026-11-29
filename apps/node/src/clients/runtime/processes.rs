@@ -413,7 +413,6 @@ fn run_exit_monitor(
                 && !entry.live.is_fenced()
             {
                 runtime.spawn(async move {
-                    entry.live.drain_terminal_events().await;
                     super::sessions::mark_unknown(&service, &entry.live, "process_exited").await;
                 });
             }
