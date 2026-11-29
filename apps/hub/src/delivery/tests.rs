@@ -886,6 +886,72 @@ async fn receipt_finalization_outlives_the_client_deadline_during_writer_overloa
 }
 
 #[tokio::test]
+async fn workflow_command_dispatch_requires_proven_acceptance_after_a_commit_error() -> TestResult {
+    let bridge = FakeBridge::new();
+    bridge.set(CommandOutcome::Succeeded, None)?;
+    let f = Fixture::new(bridge.clone()).await?;
+    let node = NodeId::generate()?;
+    f.node(&node, &ParticipantId::generate()?, "agent").await?;
+    let start = || RunWorkflowRequest {
+        target_node_id: node.clone(),
+        workflow_name: "deploy".into(),
+        workspace_dir: ".".into(),
+        params: Default::default(),
+    };
+
+    let reject_commit = Arc::new(AtomicBool::new(false));
+    let armed = reject_commit.clone();
+    f.state
+        .db
+        .write_sqlite(move |tx| {
+            // A commit hook rejects the transaction before SQLite writes the WAL.
+            tx.commit_hook(Some(move || armed.swap(false, Ordering::SeqCst)))?;
+            Ok(WriteOutcome::new(()))
+        })
+        .await?;
+    reject_commit.store(true, Ordering::SeqCst);
+    result_code(
+        run_workflow(&f.state, &f.admin, "start-workflow", start()).await,
+        ErrorCode::DeliveryUnknown,
+    )?;
+    assert_eq!(bridge.shared.submits.load(Ordering::SeqCst), 0);
+
+    f.state
+        .db
+        .write_sqlite(|tx| {
+            tx.commit_hook(None::<fn() -> bool>)?;
+            // A WAL hook runs after the transaction is durable. Keep returning the
+            // error to exercise both initial acceptance and terminal receipt readback.
+            tx.wal_hook(Some(|_, _| {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                    None,
+                ))
+            }));
+            Ok(WriteOutcome::new(()))
+        })
+        .await?;
+    let ran = run_workflow(&f.state, &f.admin, "start-workflow", start()).await?;
+    assert_eq!(
+        run_workflow(&f.state, &f.admin, "start-workflow", start()).await?,
+        ran
+    );
+    let run = RunId::from_operation(&ran.operation_id);
+    let cancel = || CancelWorkflowRequest {
+        target_node_id: node.clone(),
+    };
+    let stopped =
+        cancel_workflow(&f.state, &f.admin, "cancel-workflow", run.clone(), cancel()).await?;
+    assert_eq!(
+        cancel_workflow(&f.state, &f.admin, "cancel-workflow", run, cancel()).await?,
+        stopped
+    );
+    assert_eq!(bridge.shared.submits.load(Ordering::SeqCst), 2);
+    f.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn recovering_an_unacknowledged_acceptance_never_starts_bridge_delivery() -> TestResult {
     let bridge = FakeBridge::new();
     let f = Fixture::new(bridge.clone()).await?;

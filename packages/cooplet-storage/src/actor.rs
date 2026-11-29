@@ -39,13 +39,13 @@ struct CommitWitness {
 }
 
 impl CommitWitness {
-    fn is_present(self, db: &Connection) -> bool {
+    fn is_present(&self, db: &Connection) -> bool {
         let check = || {
             let mut stmt = db.prepare(self.query)?;
             if !stmt.readonly() || stmt.column_count() != 1 {
                 return Ok(false);
             }
-            stmt.exists(rusqlite::params_from_iter(self.params))
+            stmt.exists(rusqlite::params_from_iter(&self.params))
         };
         check().unwrap_or(false)
     }

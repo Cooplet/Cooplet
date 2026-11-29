@@ -828,7 +828,7 @@ async fn deliver_owned(
         Err(WriteFailure::Storage(
             StorageError::WriteOutcomeUnknown | StorageError::CommitFailed(_),
         )) => {
-            // A failed acknowledgement cannot authorize the first bridge send.
+            // No durable proof reached this owner. Release its unused command permit.
             drop(reservation);
             // The verified recipient can re-read the authoritative answer even if
             // this commit rolled back or the following receipt read also fails.
@@ -910,22 +910,28 @@ async fn accept_request(
                 }
                 Action::Control { .. } => Vec::new(),
             };
-            Ok::<_, cooplet_storage::WriteError<HubError>>(WriteOutcome::with_events(
-                match local {
-                    Some(reply) => Accepted::Done(
-                        reply,
-                        target
-                            .workflow_answer_node
-                            .zip(request.in_reply_to().cloned())
-                            .map(|(node_id, question_id)| workflow_questions::AnswerHint {
-                                node_id,
-                                question_id,
-                            }),
-                    ),
-                    None => Accepted::Dispatch(target),
-                },
-                events,
-            ))
+            let accepted = match local {
+                Some(reply) => Accepted::Done(
+                    reply,
+                    target
+                        .workflow_answer_node
+                        .zip(request.in_reply_to().cloned())
+                        .map(|(node_id, question_id)| workflow_questions::AnswerHint {
+                            node_id,
+                            question_id,
+                        }),
+                ),
+                None => Accepted::Dispatch(target),
+            };
+            let outcome = WriteOutcome::with_events(accepted, events);
+            if matches!(request.kind, Kind::RunWorkflow | Kind::CancelWorkflow) {
+                // Only the owner that just inserted this ID still holds the original permit.
+                return Ok(outcome.with_commit_witness(
+                    "SELECT 1 FROM operations WHERE operation_id = ?1 AND state = 'accepted'",
+                    [request.id.to_string().into()],
+                ));
+            }
+            Ok(outcome)
         })
         .await
 }

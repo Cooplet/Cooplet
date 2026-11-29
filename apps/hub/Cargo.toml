@@ -45,4 +45,5 @@ utoipa = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks"] }
 tokio = { workspace = true, features = ["test-util"] }
