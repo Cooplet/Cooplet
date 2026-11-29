@@ -343,6 +343,10 @@ impl App {
         let mut card = match &part {
             Part::Question(question) => {
                 question.validate()?;
+                let now = store::now_ms();
+                if question.expires_at_ms.is_some_and(|expiry| expiry <= now) {
+                    return self.next().await;
+                }
                 let id = route
                     .parent
                     .as_ref()
@@ -352,13 +356,25 @@ impl App {
                     .store
                     .tx(move |tx| store::card(tx, CardKey::Question(id)))
                     .await?;
-                if existing
-                    .as_ref()
-                    .is_some_and(|card| card.message.is_some() || card.closed.is_some())
-                {
+                if existing.as_ref().is_some_and(|card| {
+                    card.message.is_some() || card.closed.is_some() || card.deadline_ms <= now
+                }) {
                     return self.next().await;
                 }
                 existing
+            }
+            _ => None,
+        };
+        // Opening a protected download can reject the attachment. Resolve
+        // it before creating a Telegram topic or sending any file metadata.
+        let file = match &part {
+            Part::File(attachment)
+                if (1..=media::CLOUD_SEND_LIMIT).contains(&attachment.size_bytes) =>
+            {
+                match media::outgoing_part(&self.source, attachment).await {
+                    Ok(file) => Some(file),
+                    Err(error) => return self.attachment_read_failed(error).await,
+                }
             }
             _ => None,
         };
@@ -438,31 +454,19 @@ impl App {
             }
             Part::File(attachment) => {
                 let caption = if topic == 0 && !general {
-                    format!("[{label}]")
+                    conversation_prefix(&label)
                 } else {
                     String::new()
                 };
-                if attachment.size_bytes == 0 || attachment.size_bytes > media::CLOUD_SEND_LIMIT {
-                    let text = truncate(
-                        &format!(
-                            "{caption}{}",
-                            media::download_hint(&self.source, &attachment)
-                        ),
-                        MESSAGE_LIMIT,
-                    );
-                    self.phase(Phase::InFlight).await?;
+                self.phase(Phase::InFlight).await?;
+                if let Some(file) = file {
+                    file.send(&self.bot, chat, topic, caption.trim_end()).await
+                } else {
+                    let hint = media::download_hint(&self.source, &attachment);
+                    let text = truncate(&format!("{caption}{hint}"), MESSAGE_LIMIT);
                     self.bot
                         .send_text(&SendText::new(chat, topic, &text), topic)
                         .await
-                } else {
-                    match media::outgoing_part(&self.source, &attachment).await {
-                        Ok(file) => {
-                            self.phase(Phase::InFlight).await?;
-                            file.send(&self.bot, chat, topic, &truncate(&caption, 1024))
-                                .await
-                        }
-                        Err(error) => return self.attachment_read_failed(error).await,
-                    }
                 }
             }
         };

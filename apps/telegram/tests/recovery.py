@@ -387,9 +387,9 @@ def revoked_while_waiting(root, binary, token):
         print("A queued Hub event revalidates the revoked bearer at publication time", flush=True)
 
 
-def denied_attachment(root, binary, token):
+def denied_attachment(root, binary, token, topics):
     root.mkdir(mode=0o700)
-    with node() as fixture, bot_api(topics=False) as remote:
+    with node() as fixture, bot_api(topics=topics) as remote:
         fixture.revoked = False
         fixture.revocation_checks = 0
         fixture.blob_denial = 401
@@ -411,12 +411,19 @@ def denied_attachment(root, binary, token):
             text(remote, "Connected.")
             assert fixture.stream.wait(10)
             with fixture.condition:
+                if topics:
+                    fixture.dm("", sender_node_id=NODE, question={
+                        "mode": "text", "prompt": "Question expired before delivery", "expires_at_ms": 1,
+                    })
+                    fixture.events[-1].update(source_kind="hub", source_id=HUB)
+                last_confirmed = fixture.last_seq
                 fixture.dm("", sender_node_id=NODE, attachments=[attachment])
                 fixture.events[-1].update(source_kind="hub", source_id=HUB)
             until(lambda: fixture.blob_reads == 1 and fixture.revoked, "401 from protected attachment GET")
             remote.command("/status")
             text(remote, "Cooplet is unavailable. Check the source and bearer.")
-            assert read_cursor(root)[0] == BOUNDARY
+            assert read_cursor(root)[0] == last_confirmed
+            assert not any(method == "createForumTopic" for method, _, _ in remote.calls)
 
             with fixture.condition:
                 # Authentication recovers, but the resource remains hidden.
@@ -424,13 +431,18 @@ def denied_attachment(root, binary, token):
                 fixture.revoked = False
                 fixture.dm("Next event after hidden attachment", sender_node_id=NODE)
                 fixture.events[-1].update(source_kind="hub", source_id=HUB)
-            text(remote, "Next event after hidden attachment")
+            request, _ = text(remote, "Next event after hidden attachment")
             assert fixture.blob_reads == 2
+            topics_created = [result["message_thread_id"] for method, _, result in remote.calls
+                              if method == "createForumTopic"]
+            assert topics_created == ([request["message_thread_id"]] if topics else [])
             assert not any(method == "sendDocument" or (
                 method == "sendMessage" and any(value in data["text"]
                     for value in (attachment["blob_id"], attachment["name"], str(attachment["size_bytes"])))
             ) for method, data, _ in remote.calls)
-        print("Attachment 401 pauses egress and a masked 404 advances without exposing metadata", flush=True)
+        mode = "topics" if topics else "single chat"
+        print(f"Attachment 401 pauses egress and a masked 404 advances without a Telegram effect ({mode})",
+              flush=True)
 
 
 def main():
@@ -556,7 +568,8 @@ def main():
 
     mode_change(root / "mode", binary, token)
     revoked_while_waiting(root / "revoked", binary, token)
-    denied_attachment(root / "denied-attachment", binary, token)
+    denied_attachment(root / "denied-attachment", binary, token, topics=False)
+    denied_attachment(root / "denied-attachment-topics", binary, token, topics=True)
 
 
 if __name__ == "__main__":

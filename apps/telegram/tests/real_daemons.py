@@ -498,7 +498,7 @@ def thread_cases(remote, owner, peer, peer_actor, topics):
     return endpoint
 
 
-def media_cases(remote, owner, peer, endpoint):
+def media_cases(remote, owner, peer, endpoint, peer_actor):
     mib = 1024 * 1024
     incoming = b"d" * (20 * mib)
     remote.files["exact-cloud-limit"] = (incoming, None, False)
@@ -537,6 +537,20 @@ def media_cases(remote, owner, peer, endpoint):
             assert document["document"]["size"] == 50 * mib
             assert document["document"]["sha256"] == hashlib.sha256(payload).hexdigest()
     print("Streamed 20 MiB inbound, 50 MiB outbound, oversized inbound, wrong length and empty outbound", flush=True)
+
+    fresh_thread = owner("/v1/threads", {"title": "Document first"})["thread_id"]
+    owner(f"/v1/threads/{fresh_thread}/members/join", {"member_key": peer_actor})
+    mark = remote.marker()
+    remote.command("/use #Document first")
+    remote.find("sendMessage", lambda data: data["text"] == "Target selected. #Document first", after=mark)
+    payload = b"first file in a new topic"
+    attachment = peer("/v1/blobs", binary=payload)
+    peer(f"/v1/threads/{fresh_thread}/posts", {"body": "", "attachments": [attachment]})
+    _, topic = remote.find("createForumTopic", lambda data: data["name"] == "#Document first", after=mark)
+    document, _ = remote.find("sendDocument", after=mark)
+    assert document["message_thread_id"] == topic["message_thread_id"]
+    assert document["document"]["sha256"] == hashlib.sha256(payload).hexdigest()
+    print("A verified attachment can be the first delivery in a private topic", flush=True)
 
 
 def start_chat(remote):
@@ -761,7 +775,7 @@ def main():
                 run_cases(remote, node, launch_hub)
                 hub_agents(remote, owner, node)
                 endpoint = thread_cases(remote, owner, peer, peer_actor["principal_id"], topics=True)
-                media_cases(remote, owner, peer, endpoint)
+                media_cases(remote, owner, peer, endpoint, peer_actor["principal_id"])
 
     for state in ("telegram-node", "telegram-hub"):
         db = root / state / "telegram.sqlite3"
