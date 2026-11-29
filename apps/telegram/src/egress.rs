@@ -461,16 +461,7 @@ impl App {
                             file.send(&self.bot, chat, topic, &truncate(&caption, 1024))
                                 .await
                         }
-                        Err(_) => {
-                            let text = truncate(
-                                &media::download_hint(&self.source, &attachment),
-                                MESSAGE_LIMIT,
-                            );
-                            self.phase(Phase::InFlight).await?;
-                            self.bot
-                                .send_text(&SendText::new(chat, topic, &text), topic)
-                                .await
-                        }
+                        Err(error) => return self.attachment_read_failed(error).await,
                     }
                 }
             }
@@ -478,6 +469,26 @@ impl App {
         match result {
             Ok(message) => self.record(chat, topic, message, route, card).await,
             Err(error) => self.handle_send_failure(chat, topic, error).await,
+        }
+    }
+
+    async fn attachment_read_failed(&self, error: ClientError) -> Result<Step> {
+        match &error {
+            ClientError::HubIdentityMismatch { .. }
+            | ClientError::UnexpectedStatus { status: 401 } => Ok(Step::SourceUnavailable),
+            ClientError::Problem(problem) if problem.status == 401 => Ok(Step::SourceUnavailable),
+            ClientError::Transport(_)
+            | ClientError::Timeout(_)
+            | ClientError::UnexpectedStatus {
+                status: 429 | 500..=599,
+            } => Ok(Step::Retry),
+            ClientError::Problem(problem) if problem.retryable => Ok(Step::Retry),
+            _ => {
+                // A protected read can return a masked 404. Neither it nor
+                // any other failed read authorizes a Telegram download hint.
+                eprintln!("Cooplet attachment unavailable: {error}");
+                self.next().await
+            }
         }
     }
 

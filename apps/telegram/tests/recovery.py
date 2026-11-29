@@ -314,6 +314,15 @@ class HubHandler(NodeHandler):
             self.json({"hub_id": HUB, "display_name": "Hub fixture", "protocol_version": 1})
             return
         assert self.headers["X-Cooplet-Hub"] == HUB
+        if path.startswith("/v1/blobs/") and getattr(self.server, "blob_denial", None):
+            status = self.server.blob_denial
+            self.server.blob_reads += 1
+            self.server.revoked = status == 401
+            code = "unauthorized" if status == 401 else "not_found"
+            self.json({"type": "about:blank", "title": "Attachment unavailable",
+                       "code": code, "status": status, "detail": "Fixture read denied", "retryable": False},
+                      status, "application/problem+json")
+            return
         if self.server.revoked:
             self.server.revocation_checks += 1
             self.json({"type": "https://cooplet.dev/problems/unauthorized", "title": "Unauthorized",
@@ -376,6 +385,52 @@ def revoked_while_waiting(root, binary, token):
             text(remote, "Cooplet is unavailable. Check the source and bearer.")
             assert not any(name == "sendMessage" and payload in data["text"] for name, data, _ in remote.calls)
         print("A queued Hub event revalidates the revoked bearer at publication time", flush=True)
+
+
+def denied_attachment(root, binary, token):
+    root.mkdir(mode=0o700)
+    with node() as fixture, bot_api(topics=False) as remote:
+        fixture.revoked = False
+        fixture.revocation_checks = 0
+        fixture.blob_denial = 401
+        fixture.blob_reads = 0
+        fixture.stream = threading.Event()
+        fixture.agents = {FIRST: dict(participant(FIRST, "first"), node_id=NODE)}
+        fixture.RequestHandlerClass = HubHandler
+        bearer = root / "bearer"
+        private_write(bearer, "fixture-operator")
+        command = bot_args(binary, root / "adapter", remote, token, [
+            "hub", "--endpoint", fixture.endpoint, "--hub-id", HUB, "--bearer-file", bearer,
+        ])
+        attachment = {
+            "blob_id": "blob_" + "0" * 25 + "6", "name": "protected-filename.txt",
+            "mime_type": "text/plain", "size_bytes": 1337, "sha256": "0" * 64,
+        }
+        with daemon(command, root / "app.log"):
+            remote.command("/start")
+            text(remote, "Connected.")
+            assert fixture.stream.wait(10)
+            with fixture.condition:
+                fixture.dm("", sender_node_id=NODE, attachments=[attachment])
+                fixture.events[-1].update(source_kind="hub", source_id=HUB)
+            until(lambda: fixture.blob_reads == 1 and fixture.revoked, "401 from protected attachment GET")
+            remote.command("/status")
+            text(remote, "Cooplet is unavailable. Check the source and bearer.")
+            assert read_cursor(root)[0] == BOUNDARY
+
+            with fixture.condition:
+                # Authentication recovers, but the resource remains hidden.
+                fixture.blob_denial = 404
+                fixture.revoked = False
+                fixture.dm("Next event after hidden attachment", sender_node_id=NODE)
+                fixture.events[-1].update(source_kind="hub", source_id=HUB)
+            text(remote, "Next event after hidden attachment")
+            assert fixture.blob_reads == 2
+            assert not any(method == "sendDocument" or (
+                method == "sendMessage" and any(value in data["text"]
+                    for value in (attachment["blob_id"], attachment["name"], str(attachment["size_bytes"])))
+            ) for method, data, _ in remote.calls)
+        print("Attachment 401 pauses egress and a masked 404 advances without exposing metadata", flush=True)
 
 
 def main():
@@ -501,6 +556,7 @@ def main():
 
     mode_change(root / "mode", binary, token)
     revoked_while_waiting(root / "revoked", binary, token)
+    denied_attachment(root / "denied-attachment", binary, token)
 
 
 if __name__ == "__main__":

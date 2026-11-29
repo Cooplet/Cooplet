@@ -9,7 +9,9 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use cooplet_client::{BlobDownload, BlobUploadOutcome, BlobUploadSpec, UploadVerification};
+use cooplet_client::{
+    BlobDownload, BlobUploadOutcome, BlobUploadSpec, ClientError, UploadVerification,
+};
 use cooplet_protocol::{AttachmentRef, SourceId, validate_attachment_name, validate_media_type};
 use futures_util::{Stream, stream};
 use reqwest::{Body, multipart};
@@ -36,7 +38,7 @@ pub enum UploadError {
     #[error(transparent)]
     Telegram(#[from] Error),
     #[error(transparent)]
-    Cooplet(#[from] cooplet_client::ClientError),
+    Cooplet(#[from] ClientError),
 }
 
 pub async fn upload(
@@ -136,8 +138,10 @@ impl AsyncRead for CloudFile {
 pub async fn outgoing_part(
     source: &Source,
     attachment: &AttachmentRef,
-) -> crate::Result<OutgoingFile> {
-    attachment.validate()?;
+) -> Result<OutgoingFile, ClientError> {
+    attachment
+        .validate()
+        .map_err(|_| ClientError::InvalidInput("invalid attachment reference".into()))?;
     let download = source
         .client
         .open_blob_download(
@@ -146,11 +150,13 @@ pub async fn outgoing_part(
             attachment.size_bytes,
         )
         .await?;
-    if download
-        .content_length
-        .is_some_and(|length| length != attachment.size_bytes)
+    if let Some(actual) = download.content_length
+        && actual != attachment.size_bytes
     {
-        return Err("Cooplet attachment length does not match the reference".into());
+        return Err(ClientError::BlobLengthMismatch {
+            expected: attachment.size_bytes,
+            actual,
+        });
     }
 
     let verified = Arc::new(AtomicBool::new(false));
@@ -164,7 +170,8 @@ pub async fn outgoing_part(
     let part =
         multipart::Part::stream_with_length(Body::wrap_stream(chunks), attachment.size_bytes)
             .file_name(attachment.name.clone())
-            .mime_str(&attachment.mime_type)?;
+            .mime_str(&attachment.mime_type)
+            .map_err(|_| ClientError::InvalidInput("invalid attachment MIME type".into()))?;
     Ok(OutgoingFile { part, verified })
 }
 
